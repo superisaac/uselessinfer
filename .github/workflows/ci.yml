@@ -1,0 +1,26 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.16.0
+      - name: Format check
+        run: zig build fmt-check
+      - name: Unit tests
+        run: zig build test
+      - name: Cross-compile check
+        run: |
+          zig build -Dtarget=x86_64-linux
+          zig build -Dtarget=aarch64-linux
