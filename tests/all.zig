@@ -1,0 +1,6 @@
+//! Root of the integration tests (conformance and end-to-end), built against the library module.
+test {
+    _ = @import("ref_ops.zig");
+    _ = @import("conformance.zig");
+    _ = @import("model_e2e.zig");
+}

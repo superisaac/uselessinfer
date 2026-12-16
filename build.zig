@@ -45,7 +45,15 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
 
-    const fmt_paths: []const []const u8 = &.{ "src", "build.zig", "build.zig.zon" };
+    const integration = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("tests/all.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "uselessinfer", .module = mod }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(integration).step);
+
+    const fmt_paths: []const []const u8 = &.{ "src", "tests", "build.zig", "build.zig.zon" };
     b.step("fmt", "Format all Zig sources").dependOn(&b.addFmt(.{ .paths = fmt_paths }).step);
     b.step("fmt-check", "Check Zig formatting (CI)").dependOn(&b.addFmt(.{ .paths = fmt_paths, .check = true }).step);
 }

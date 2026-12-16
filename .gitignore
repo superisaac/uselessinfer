@@ -2,3 +2,7 @@
 zig-out/
 zig-pkg/
 *.metallib
+*~
+.vscode/
+__pycache__/
+*.pyc

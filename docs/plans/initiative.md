@@ -2,7 +2,7 @@
 
 | Item | Content |
 |---|---|
-| Status | Draft v1. **Planning only, no implementation.** |
+| Status | Living plan. Implementation is under way: the boxes in §9 show which milestones have landed, and each milestone section records where the implementation deviated from the original draft. |
 | Date | 2026-12-16 |
 | Toolchain | Zig 0.16.0 (installed and verified locally); macOS arm64 is the first-class platform |
 | License | MIT (decided) |
@@ -121,36 +121,40 @@ Licensing note: this project is **MIT-licensed** (decided, §12). llama.cpp and 
 
 ```text
 uselessinfer/
-├── build.zig, build.zig.zon       # -Dmetal -Dsimd -Dcuda; steps: run / test / bench / fmt
+├── build.zig, build.zig.zon       # -Dmetal -Dsimd -Dcuda; steps: run / test / fmt / fmt-check
 ├── src/
 │   ├── root.zig                   # library entry
-│   ├── main.zig                   # CLI: run | serve | inspect | bench
-│   ├── core/                      # dtype, tensor, workspace, errors, log
-│   ├── gguf/                      # reader (mmap + parse), meta, split (shards), writer (test fixtures only)
-│   ├── quant/                     # formats (block layouts + registry), q8_0, q4_0, q4_k, q6_k, ...
+│   ├── main.zig                   # CLI dispatcher: inspect | run | tokenize | (bench | serve later)
+│   ├── cli/                       # args.zig (option parsing), run.zig, tokenize.zig; bench.zig / serve.zig later
+│   ├── core/                      # dtype, tensor (Buffer / Tensor / Workspace), diag (loader error text)
+│   ├── gguf/                      # file (mmap + parse), inspect, writer (test fixtures only); split shards later (M5)
+│   ├── quant/                     # formats (registry + Format), q8_0, q4_0, q6_k, q4_k, ...
 │   ├── backend/
 │   │   ├── backend.zig            # Backend / VTable / Caps / Buffer / Op / Cmd
-│   │   ├── registry.zig           # comptime backend registry, --backend auto, Fallback composition
-│   │   ├── cpu/                   # cpu, pool (thread pool), simd, matmul, attention, norm_rope, moe
-│   │   ├── metal/                 # metal.zig, shim.m, kernels/*.metal
+│   │   ├── registry.zig           # comptime backend registry, --backend auto, Fallback composition (M4)
+│   │   ├── cpu/                   # cpu, matmul, norm_rope, attention, elementwise; pool, simd, moe later
+│   │   ├── metal/                 # metal.zig, shim.m, kernels/*.metal (M4)
 │   │   └── cuda/                  # cuda.zig (stub), README.md (implementation guide)
 │   ├── model/
 │   │   ├── hparams.zig            # GGUF metadata -> hyperparameters
-│   │   ├── weights.zig            # tensor-name mapping + WeightStore (zero-copy via wrapHost)
+│   │   ├── arch.zig + arch/       # the Arch declaration + registry; llama, qwen2, qwen3, olmoe, ... (each <= 100 lines)
+│   │   ├── weights.zig            # tensor-name mapping + shape checks; zero-copy over the mmap via wrapHost
 │   │   ├── decoder.zig            # generic Decoder: GQA, qk-norm, rope, sliding window, dense / MoE FFN
-│   │   ├── moe.zig                # Cmd sequence for routing and expert FFN
-│   │   └── arch/                  # llama, qwen2, qwen3, olmoe, qwen3moe, mixtral ... (each <= 100 lines)
+│   │   ├── model.zig              # Model = hparams + arch + weights; Model.load
+│   │   ├── fixture.zig            # deterministic tiny llama GGUF generator for tests
+│   │   └── moe.zig                # Cmd sequence for routing and expert FFN (M5)
 │   ├── kv/
-│   │   ├── spec.zig               # KVSpec / KVGroup / KVConfig
-│   │   ├── block_pool.zig         # free queue + ref counts + hash index
-│   │   ├── manager.zig            # block tables, slot mapping, prefix matching, window freeing
+│   │   ├── kv.zig                 # aggregator
 │   │   ├── store.zig              # device-side K/V buffers (via backend.alloc) and KVLayer views
+│   │   ├── spec.zig               # KVSpec / KVGroup / KVConfig (M3)
+│   │   ├── block_pool.zig         # free queue + ref counts + hash index (M3)
+│   │   ├── manager.zig            # block tables, slot mapping, prefix matching, window freeing (M3)
 │   │   └── tier.zig               # RAM hot tier / SSD cold tier (M6)
-│   ├── engine/                    # request, scheduler, runner, sampler, engine
-│   ├── tokenizer/                 # bpe, spm, pretok, unicode_tables, chat_template
+│   ├── engine/                    # runner, sampler (M1); request, scheduler, engine (M3)
+│   ├── tokenizer/                 # bpe, pretok, unicode tables, chat templates; spm later
 │   └── server/                    # http, openai (M6)
-├── tools/                         # gen_fixture.zig (random tiny-model GGUF), gen_unicode.zig, compare_llama.sh
-├── tests/                         # conformance and end-to-end (unit tests live in the source files)
+├── tools/                         # compare_llama.py (inspect / tokenize), compare_generate.py (logits / greedy text), gen_unicode.py
+├── tests/                         # ref_ops + ref_model (f64 oracles), conformance (per backend), model_e2e
 ├── bench/
 └── docs/plans/initiative.md
 ```
@@ -180,18 +184,18 @@ pub const Tensor = struct {
 
 - `gguf.File.open`: read-only mmap (`std.Io.File.MemoryMap`) → parse the header (magic `GGUF`, version 3, `tensor_count` u64, `kv_count` u64) → metadata table → tensor-info table (name → dtype, ne, offset). The data region starts at `align_up(end of info, general.alignment)` (default alignment 32); tensor `offset` is relative to the data region.
 - **Large arrays are not expanded.** `tokenizer.ggml.tokens / scores / merges` only record `(offset, count, elem_type)`; the tokenizer builds its tables once.
-- **Split files.** Recognize `*-0000N-of-0000M.gguf` (`split.no` / `split.count`) and merge into one view. The local `llama-gguf-split` can generate test shards.
+- **Split files.** Recognize `*-0000N-of-0000M.gguf` (`split.no` / `split.count`) and merge into one view. The local `llama-gguf-split` can generate test shards. **Deferred to M5** (the first split models are the large MoE targets); until then a sharded model fails to load with a missing-tensor error.
 - **Defensive parsing (GGUF is untrusted input).** All lengths and offsets use checked arithmetic and are compared against the file size; caps on kv count, tensor count, string and array length; big-endian files are rejected; failures return errors. Backed by fuzz tests.
 - **Mixed quantization.** Tensors in one file may have different types. In the local "Q4_0" model `output.weight` is Q6_K (Appendix C).
 - **Tied embeddings.** If `output.weight` is missing, fall back to `token_embd.weight` (SmolLM2 does this).
-- **Hyperparameters.** `hp.get(u32, "{arch}.block_count")`; missing key → default declared by the Arch → otherwise an error that names the key.
+- **Hyperparameters.** `HParams.fromGguf` reads `{arch}.*` keys with llama.cpp's defaults (`head_count_kv` = `head_count`, `key_length` = `embedding_length / head_count`, `rope.freq_base` = 10000, ...). A missing required key or an inconsistent combination returns an error and leaves a message that names the key in a `core.Diag` buffer. Library code never logs (so negative tests stay quiet); the CLI prints the message. Implausible values (more than 4096 layers, absurd widths) are rejected so that later products of dimensions cannot overflow.
 - We use `gguf.File` directly. If safetensors is added later, we extract a `WeightSource` then (not now).
 
 ### 6.3 Quantization Formats (seam: Quant)
 
 - `quant/formats.zig`: `Format{ block_elems, block_bytes, dequantRow, quantizeRow?, vecDot, dot_type }`, built at comptime as a `std.EnumArray(DType, Format)`.
 - **First batch:** F32 / F16 / BF16 / Q8_0 / Q4_0 / Q6_K (M1; what the three local models need) → Q4_K / Q5_K / Q8_K (M2) → Q4_1 / Q5_0 / Q5_1 / Q3_K / Q2_K / MXFP4 as needed (MXFP4 is needed by gpt-oss). The IQ family is not planned.
-- **Activation quantization happens inside matmul.** On CPU the activation row is first quantized to Q8_0 / Q8_K and then dotted with the weight row in integers (the llama.cpp approach). The Metal GEMV uses f32 / f16 activations against dequantized weights directly.
+- **Activation quantization happens inside matmul.** On CPU the activation row is first quantized to Q8_0 / Q8_K and then dotted with the weight row in integers (the llama.cpp approach). The Metal GEMV uses f32 / f16 activations against dequantized weights directly. **M1 keeps f32 activations everywhere** (weights are decoded on the fly); the integer kernels arrive in M2. Because llama.cpp does quantize activations, M1 is compared with llama.cpp running an F32 *twin* of the model: `llama-quantize --allow-requantize MODEL TWIN F32` dequantizes every tensor exactly, so the oracle sees the same weights without activation noise (`tools/compare_generate.py`). Against the quantized file itself llama.cpp drifts by about 0.2 in the logits and flips near-tie greedy tokens (SmolLM2 Q8_0 diverges at token 12); that gap closes with M2's integer kernels.
 - Adding a quant type = one file (block struct + dequant + dot) + one table row + (Metal) one kernel instantiation line.
 
 ### 6.4 Backend Interface (seam: Backend)
@@ -468,9 +472,10 @@ pub const AttnMeta = struct {
 
 ### 6.11 Tokenizer and Chat Templates
 
-- Both local models use `tokenizer.ggml.model = gpt2` (byte-level BPE), with `pre` = `olmo` / `smollm`. **First batch:** byte-level BPE + hand-written pre-tokenizer state machines selected by `tokenizer.ggml.pre` (gpt2 / olmo / smollm / qwen2 / llama3) + Unicode L / N category tables (`tools/gen_unicode.zig` generates compact range tables, because the Zig standard library has no regex). **Second batch:** SPM (`llama`). WordPiece is not planned.
-- BOS / EOS / `add_bos` behavior follows the GGUF metadata; `llama-tokenize` is the gold standard for diffing.
-- **Chat templates.** First, recognize and hard-code common formats (ChatML / Llama3 / Mistral, ...) by template substring, as llama.cpp does; a mini-Jinja subset comes later.
+- Both local models use `tokenizer.ggml.model = gpt2` (byte-level BPE), with `pre` = `olmo` / `smollm`. **First batch:** byte-level BPE + hand-written pre-tokenizer state machines selected by `tokenizer.ggml.pre` (gpt2 / olmo / smollm / qwen2 / llama3) + Unicode L / N category tables (`tools/gen_unicode.py` generates compact range tables, because the Zig standard library has no regex). **Second batch:** SPM (`llama`). WordPiece is not planned.
+- **As built (M1).** `src/tokenizer/`: `bpe.zig` (byte-to-unicode map, merge ranks, a linked list plus a heap per pre-token), `pretok.zig` (hand-coded matchers for the four regex families `gpt2` / `smollm` / `qwen2` / `llama3`, chosen through a name table over `tokenizer.ggml.pre`: `olmo` and `mpt` are gpt2, `starcoder` and `refact` are smollm, `llama-bpe` is llama3), `utf8.zig` (llama.cpp's validity rules before pre-tokenizing, and `Utf8Stream` for streaming detokenization), `unicode_tables.zig` (generated from Python's `unicodedata`; the 4302 letters and 80 digits that Unicode 16.0 added are held back because llama.cpp's tables predate them, and `gen_unicode.py --compare` proves that nothing else differs), `chat.zig` (ChatML only). `uselessinfer tokenize` exposes the tokenizer on its own. A model whose `tokenizer.ggml.model` is not `gpt2` (SPM: Llama 2, Mistral) fails with `UnsupportedTokenizer`; `run --prompt-ids` still works for it.
+- BOS / EOS / `add_bos` behavior follows the GGUF metadata; `llama-tokenize` is the gold standard for diffing (`tools/compare_llama.py tokenize`).
+- **Chat templates.** First, recognize and hard-code common formats (ChatML / Llama3 / Mistral, ...) by template substring, as llama.cpp does; a mini-Jinja subset comes later. **As built (M1):** only ChatML is recognized (the template text contains `<|im_start|>`); any other template means "no chat format" and `run --chat` says so. The template is recognized, not interpreted, so what a Jinja program would add is missing: SmolLM2's template injects a default system message when none is given, and ours does not (pass `--system`).
 - Streaming detokenization must handle UTF-8 sequences that straddle token boundaries, and stop strings.
 
 ### 6.12 CLI and Server
@@ -497,7 +502,7 @@ Server (M6): `std.http.Server` implementing `/v1/chat/completions`, `/v1/complet
 | Op conformance | Per `backend × dtype`, compare with `tests/ref_ops.zig` (naive, f64 accumulation). Tolerance: f32 relative 1e-5, f16 / quantized 1e-2. **A new backend must be all green.** | CI (CPU), local (Metal) |
 | End-to-end diffing | The local llama.cpp tools: `llama-tokenize` (tokenizer gold standard), `llama-eval-callback` (per-layer tensor statistics, to find the first diverging layer), `llama-cli --temp 0` (greedy sequence), `llama-perplexity` (quality), `llama-bench` (performance) | Local; skipped when models are missing |
 | Fuzz / property | Mutation fuzzing of GGUF headers and kv; random KV-manager operation sequences; scheduler invariants | Short runs in CI, long runs locally |
-| Fixtures | `tools/gen_fixture.zig` generates deterministic random tiny models (dense / MoE) as GGUF. This machine has no Python `gguf` / numpy, so it is written in Zig, which also exercises `gguf/writer.zig` | CI |
+| Fixtures | `src/model/fixture.zig` generates deterministic random tiny llama models (any weight type) as GGUF bytes through `gguf/writer.zig`; an MoE variant joins with M5. This machine has no Python `gguf` / numpy, so the generator is written in Zig. `tests/ref_model.zig` is a naive f64 forward pass over such files, the oracle of `tests/model_e2e.zig` | CI |
 
 **Numerical acceptance** (greedy decoding can flip on near-ties because of accumulation order, so we cannot require bit-identical tokens):
 
@@ -550,7 +555,7 @@ llama-bench -m MODEL.gguf -p 512 -n 128 -r 2 -ngl 0,99 -t 8 -o md   # ngl 0 = CP
 | Milestone | Theme | Depends on | Estimate (one person, AI-assisted; scheduling aid only) | Done |
 |---|---|---|---|---|
 | M0 | Scaffolding | - | 0.5 wk | [x] |
-| M1 | GGUF + scalar CPU dense inference | M0 | 2–3 wk | [ ] |
+| M1 | GGUF + scalar CPU dense inference | M0 | 2–3 wk | [x] |
 | M2 | CPU performance (SIMD / threads / K-quants) | M1 | 2 wk | [ ] |
 | M3 | Engine core + KV options | M1 | 2–3 wk | [ ] |
 | M4 | Metal backend | M1 (parallel with M3) | 3–4 wk | [ ] |
@@ -593,6 +598,15 @@ uselessinfer run -m SmolLM2-135M-Instruct-Q8_0.gguf -p "The capital of France is
 ```
 
   - Numerical criteria are in §7; a 1000-case `llama-tokenize` diff passes with zero mismatches; GGUF fuzzing finds no panic.
+
+**As built (M1).** Everything in the scope above landed and the acceptance commands pass.
+
+- **Oracle.** llama.cpp quantizes activations and M1 does not, so logits and greedy tokens are compared with llama.cpp running an F32 twin of the model (§6.3, `tools/compare_generate.py`). SmolLM2 in Q8_0, Q4_0, Q6_K, F16, BF16 and F32 agrees with it: the largest last-token logit difference is 0.0042 (BF16), and the 32 greedy tokens and the text that `run -p` prints are identical in every format. Q6_K needs row lengths that are multiples of 256, so the requantized 576-wide SmolLM2 has only its 30 `ffn_down` tensors in Q6_K; the rest of that path is covered by the synthetic fixtures.
+- **Tests.** `zig build test` runs 108 tests (102 without `USELESSINFER_MODELS`, which skips the model-gated ones; 105 with only the local GGUF models, because three tokenizer tests also want llama.cpp's vocabulary-only files). The conformance suite and the end-to-end tests live under `tests/` (`ref_ops.zig` and `ref_model.zig` are naive f64 oracles; `model_e2e.zig` compares the decoder with the oracle for every dtype and for MHA / MQA / partial rotary / a large rope base / linear rope scaling). The tiny GGUF generator is `src/model/fixture.zig`. Deliberately broken kernels and decoders were all caught (12 of 12 kernel mutants, 15 of 15 model-layer mutants).
+- **Tokenizer.** `llama-tokenize` diffs (`tools/compare_llama.py tokenize`, about 2200 to 3000 generated cases per vocabulary, with and without special-token parsing) have zero mismatches on SmolLM2 and OLMoE and on llama.cpp's public vocabulary-only files for llama-bpe, qwen2, starcoder, gpt-2 and refact (see §6.11).
+- **Robustness.** Loaders explain a rejected file through `core/diag.zig` instead of logging (the test runner fails any test that logs an error); `hparams` bounds every dimension; `Model.load` survives 3000 randomly corrupted headers and every truncated prefix of a valid file without a crash or a leak. A GGUF without tensors may omit the alignment padding, as llama.cpp's vocabulary-only files do.
+- **Deviations from the draft.** Split GGUF files moved to M5. The generator and the comparison tools are Python (`gen_unicode.py`, `compare_llama.py`, `compare_generate.py`) instead of the planned Zig and shell scripts. ChatML is the only chat format and SentencePiece tokenizers (Llama 2, Mistral) are not supported yet (§6.11). `run` also takes `--prompt-ids` and `--logits-stats`, which the oracle scripts use, and there is a `tokenize` command.
+- **Baseline for M2** (M2 Max, ReleaseFast, SmolLM2 Q8_0): about 15 tokens/s generation and 17 tokens/s on a 5-token prompt, against llama.cpp's 280 (tg128) and 1750 (pp512) on the CPU. A `sample` profile puts 98.5% of the decode time in `quant.q8_0.dotF32`, so M2 is mostly the integer dot kernel plus threading.
 
 ### M2 CPU Performance
 
@@ -639,7 +653,7 @@ CUDA implementation · MLA (deepseek2) · state caches (Mamba / Qwen3-Next-style
 | Metal kernels cannot catch up with llama.cpp | M4 fails | Follow its tiering (GEMV / GEMM / `_id`); `Fallback` lets us replace kernels one by one; measure per-step encode overhead first |
 | Zero-copy does not hold for file mappings | Weight memory doubles | First acceptance item of M4; fallback: chunked copy into `MTLBuffer`s and release the mmap |
 | A model exceeds `maxBufferLength` or the working set | Cannot load | Segmented `wrapHost` (tensors never straddle segments); document that a model must fit within `recommendedMaxWorkingSetSize` |
-| Tokenizer correctness (Unicode categories, pre-tokenization) | Output differs from the reference | Diff against `llama-tokenize`; tables generated by `tools/gen_unicode.zig` |
+| Tokenizer correctness (Unicode categories, pre-tokenization) | Output differs from the reference | Diff against `llama-tokenize`; tables generated by `tools/gen_unicode.py` |
 | Chat templates (Jinja) are a lot of work | Blocks chat models | Hard-code common templates first; mini-Jinja later, can be cut |
 | Per-architecture numerical details (rope variants, norm placement, softcap, renormalization switches) | Diffing fails | A checklist per arch; per-layer diff with `llama-eval-callback` |
 | MoE expert imbalance / inefficient grouped GEMM at small batch | M5 performance | Per-pair GEMV for small batches; exercise the MoE path with OLMoE from M2 / M4 on |

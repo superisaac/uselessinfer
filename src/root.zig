@@ -7,6 +7,18 @@ pub const build_options = @import("build_options");
 
 pub const version = "0.0.0";
 
+pub const dtype = @import("core/dtype.zig");
+pub const tensor = @import("core/tensor.zig");
+pub const quant = @import("quant/formats.zig");
+pub const gguf = @import("gguf/gguf.zig");
+pub const tokenizer = @import("tokenizer/tokenizer.zig");
+pub const backend = @import("backend/backend.zig");
+pub const cpu = @import("backend/cpu/cpu.zig");
+pub const diag = @import("core/diag.zig");
+pub const model = @import("model/model.zig");
+pub const kv = @import("kv/kv.zig");
+pub const engine = @import("engine/engine.zig");
+
 test {
     std.testing.refAllDecls(@This());
 }
