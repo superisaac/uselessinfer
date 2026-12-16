@@ -1,11 +1,41 @@
 //! RMS normalization and rotary position embedding.
 const std = @import("std");
 const backend = @import("../backend.zig");
+const simd = @import("../../core/simd.zig");
 const common = @import("common.zig");
 
 const require = common.require;
+const Context = common.Context;
 
-pub fn rmsnorm(o: common.Payload("rmsnorm")) common.Error!void {
+/// Sum of the squares of `n` values: f64 accumulation in the scalar reference, four vector accumulators in f32 with
+/// vectors on (about 1e-6 relative to the reference for the sizes of a model's hidden dimension).
+fn sumSquares(use_simd: bool, x: [*]const f32, n: usize) f32 {
+    if (!use_simd) {
+        var sum: f64 = 0;
+        for (0..n) |i| sum += @as(f64, x[i]) * x[i];
+        return @floatCast(sum);
+    }
+    const L = simd.f32_lanes;
+    const V = @Vector(L, f32);
+    var a: [4]V = .{ @splat(0), @splat(0), @splat(0), @splat(0) };
+    var i: usize = 0;
+    while (i + 4 * L <= n) : (i += 4 * L) {
+        inline for (0..4) |u| {
+            const v: V = x[i + u * L ..][0..L].*;
+            a[u] = @mulAdd(V, v, v, a[u]);
+        }
+    }
+    var acc = (a[0] + a[1]) + (a[2] + a[3]);
+    while (i + L <= n) : (i += L) {
+        const v: V = x[i..][0..L].*;
+        acc = @mulAdd(V, v, v, acc);
+    }
+    var sum = @reduce(.Add, acc);
+    while (i < n) : (i += 1) sum += x[i] * x[i];
+    return sum;
+}
+
+pub fn rmsnorm(cx: *const Context, o: common.Payload("rmsnorm")) common.Error!void {
     const x = o.x;
     const out = o.out;
     try require(x.dtype == .f32 and out.dtype == .f32 and x.nb[0] == 4 and out.nb[0] == 4);
@@ -19,9 +49,11 @@ pub fn rmsnorm(o: common.Payload("rmsnorm")) common.Error!void {
     for (0..x.ne[3]) |d3| for (0..x.ne[2]) |d2| for (0..x.ne[1]) |d1| {
         const src = x.rowF32(d1, d2, d3);
         const dst = out.rowF32(d1, d2, d3);
-        var sum: f64 = 0;
-        for (0..n) |i| sum += @as(f64, src[i]) * src[i];
-        const scale: f32 = 1 / @sqrt(@as(f32, @floatCast(sum / @as(f64, @floatFromInt(n)))) + o.eps);
+        const mean_square: f32 = if (cx.simd)
+            sumSquares(true, src, n) / @as(f32, @floatFromInt(n))
+        else
+            @floatCast(sumSquares(false, src, n) / @as(f64, @floatFromInt(n)));
+        const scale: f32 = 1 / @sqrt(mean_square + o.eps);
         if (weight) |wt| {
             for (0..n) |i| dst[i] = src[i] * scale * wt[i];
         } else {
@@ -32,7 +64,7 @@ pub fn rmsnorm(o: common.Payload("rmsnorm")) common.Error!void {
 
 const max_pairs = common.max_head_dim / 2;
 
-pub fn rope(o: common.Payload("rope")) common.Error!void {
+pub fn rope(cx: *common.Context, o: common.Payload("rope")) common.Error!void {
     const q = o.q;
     const k = o.k;
     const p = o.p;
@@ -48,16 +80,42 @@ pub fn rope(o: common.Payload("rope")) common.Error!void {
         factors = f.rowF32(0, 0, 0);
     }
 
+    // The inverse frequencies depend only on the parameters: compute them once per distinct set.
+    var stale = cx.rope_n_dims != p.n_dims or cx.rope_has_factors != (factors != null) or
+        cx.rope_base != p.freq_base or cx.rope_scale != p.freq_scale;
+    if (!stale) {
+        if (factors) |f| {
+            for (0..half) |i| {
+                if (cx.rope_factors[i] != f[i]) {
+                    stale = true;
+                    break;
+                }
+            }
+        }
+    }
+    if (stale) {
+        cx.rope_n_dims = p.n_dims;
+        cx.rope_has_factors = factors != null;
+        cx.rope_base = p.freq_base;
+        cx.rope_scale = p.freq_scale;
+        for (0..half) |i| {
+            const exponent = -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(p.n_dims));
+            var freq = std.math.pow(f64, p.freq_base, exponent);
+            if (factors) |f| {
+                cx.rope_factors[i] = f[i];
+                freq /= f[i];
+            }
+            cx.rope_freqs[i] = freq;
+        }
+    }
+
     var cos: [max_pairs]f32 = undefined;
     var sin: [max_pairs]f32 = undefined;
     const pos = o.pos.i32s();
     for (0..n_tok) |t| {
         const position: f64 = @floatFromInt(pos[t]);
         for (0..half) |i| {
-            const exponent = -2.0 * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(p.n_dims));
-            var freq = std.math.pow(f64, p.freq_base, exponent);
-            if (factors) |f| freq /= f[i];
-            const theta = position * p.freq_scale * freq;
+            const theta = position * p.freq_scale * cx.rope_freqs[i];
             cos[i] = @floatCast(@cos(theta));
             sin[i] = @floatCast(@sin(theta));
         }

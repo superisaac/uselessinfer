@@ -15,6 +15,7 @@ milestone box there when a milestone lands (one git commit per milestone).
 zig build                                   # build; add -Doptimize=ReleaseFast for real measurements
 zig build test                              # unit tests
 zig build run -- <args>                     # run the CLI, e.g. -- inspect model.gguf
+zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 3 -t 8   # pp / tg throughput (llama-bench style)
 zig build fmt-check                         # formatting check (CI); `zig build fmt` rewrites files
 zig build -Dtarget=x86_64-linux             # cross-compile check
 USELESSINFER_MODELS=<dir> zig build test    # also run tests that need real GGUF models (skipped when unset)
@@ -28,8 +29,12 @@ python3 -I tools/compare_llama.py tokenize MODEL.gguf       # about 2000 generat
 python3 -I tools/compare_generate.py MODEL.gguf -n 32       # last-token logits, greedy tokens and text vs llama.cpp
 ```
 
-llama.cpp quantizes activations while we (before the integer kernels of M2) do not, so `compare_generate.py` compares
-against an F32 twin of the model (`llama-quantize --allow-requantize MODEL TWIN F32`, an exact dequantization).
+Both engines quantize activations before multiplying with quantized weights (M2's integer kernels), so
+`compare_generate.py --direct` compares against llama.cpp on the same model file; without `--direct` it compares
+against an F32 twin of the model (`llama-quantize --allow-requantize MODEL TWIN F32`, an exact dequantization),
+which is the check for F32/F16/BF16 files and the f32-activation path. On a long quantized model the float order of
+the surrounding ops differs, so direct runs use the acceptance rule of `initiative.md` section 7: the greedy tokens
+agree up to a first divergence whose candidate logits are within 1e-2.
 Model-gated tests are slow in Debug builds; use `-Doptimize=ReleaseFast` for them.
 
 The tokenizer tests also read three of llama.cpp's public vocabulary-only files (`ggml-vocab-llama-bpe.gguf`,
@@ -58,3 +63,4 @@ Everything else is a plain struct; avoid inheritance and plugin systems.
 - Unit tests live next to the code; tests that need model files read `USELESSINFER_MODELS` and skip when it is unset.
 - Reference projects (llama.cpp, vLLM, oMLX, MLX) are for reading the design only; do not copy their code.
 - The project is MIT-licensed.
+- Run test and lint before each auto commit

@@ -136,6 +136,24 @@ fn fillRow(dtype: DType, rng: std.Random, std_dev: f32, row: []u8, n: usize) voi
                 rng.bytes(row[i + 2 ..][0 .. block - 2]);
             }
         },
+        .q4_k => {
+            const block = 144;
+            var i: usize = 0;
+            while (i < row.len) : (i += block) {
+                putF16(row[i..], std_dev / 16);
+                putF16(row[i + 2 ..], std_dev / 32);
+                rng.bytes(row[i + 4 ..][0 .. block - 4]); // scales and quants
+            }
+        },
+        .q5_k => {
+            const block = 176;
+            var i: usize = 0;
+            while (i < row.len) : (i += block) {
+                putF16(row[i..], std_dev / 16);
+                putF16(row[i + 2 ..], std_dev / 32);
+                rng.bytes(row[i + 4 ..][0 .. block - 4]); // scales, qh and quants
+            }
+        },
         .q6_k => {
             const block = 210;
             var i: usize = 0;
@@ -145,7 +163,7 @@ fn fillRow(dtype: DType, rng: std.Random, std_dev: f32, row: []u8, n: usize) voi
                 putF16(row[i + 208 ..], std_dev / 64);
             }
         },
-        .i32 => unreachable,
+        .i32, .q8_k => unreachable,
     }
 }
 
@@ -179,4 +197,17 @@ test "the fixture is deterministic and seeded" {
     defer std.testing.allocator.free(c);
     try std.testing.expectEqualSlices(u8, a, b);
     try std.testing.expect(!std.mem.eql(u8, a, c));
+}
+
+test "the K-quant fixture has one tensor per weight with the block size" {
+    inline for (.{ DType.q4_k, DType.q5_k, DType.q6_k }) |dt| {
+        const bytes = try tinyLlama(std.testing.allocator, .{ .n_embd = 256, .head_dim = 64, .n_ff = 256, .n_vocab = 64, .dtype = dt });
+        defer std.testing.allocator.free(bytes);
+        var f = try gguf.File.parse(std.testing.allocator, bytes);
+        defer f.close(std.testing.io);
+        const wq = f.tensor("blk.1.attn_q.weight").?;
+        try std.testing.expectEqual(dt.ggml(), wq.type);
+        try std.testing.expectEqual(@as(u64, 256), wq.ne[0]);
+        try std.testing.expectEqual(@as(u64, 256), wq.ne[1]);
+    }
 }

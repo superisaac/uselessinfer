@@ -21,6 +21,14 @@ pub const Args = struct {
         return std.fmt.parseInt(T, s, 0) catch fail("option {s}: '{s}' is not a valid number", .{ flag, s });
     }
 
+    /// The value of an option that takes `on` or `off`.
+    pub fn onOff(a: *Args, flag: []const u8) bool {
+        const s = a.value(flag);
+        if (std.mem.eql(u8, s, "on")) return true;
+        if (std.mem.eql(u8, s, "off")) return false;
+        fail("option {s}: '{s}' must be on or off", .{ flag, s });
+    }
+
     pub fn float(a: *Args, flag: []const u8) f32 {
         const s = a.value(flag);
         return std.fmt.parseFloat(f32, s) catch fail("option {s}: '{s}' is not a valid number", .{ flag, s });
@@ -44,4 +52,10 @@ test "values are consumed in order" {
     try std.testing.expectEqual(@as(f32, 0.5), a.float("--temp"));
     try std.testing.expectEqualStrings("x", a.next().?);
     try std.testing.expect(a.next() == null);
+}
+
+test "on and off" {
+    var a: Args = .{ .items = &.{ "on", "off" } };
+    try std.testing.expect(a.onOff("--simd"));
+    try std.testing.expect(!a.onOff("--simd"));
 }

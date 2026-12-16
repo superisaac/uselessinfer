@@ -556,7 +556,7 @@ llama-bench -m MODEL.gguf -p 512 -n 128 -r 2 -ngl 0,99 -t 8 -o md   # ngl 0 = CP
 |---|---|---|---|---|
 | M0 | Scaffolding | - | 0.5 wk | [x] |
 | M1 | GGUF + scalar CPU dense inference | M0 | 2–3 wk | [x] |
-| M2 | CPU performance (SIMD / threads / K-quants) | M1 | 2 wk | [ ] |
+| M2 | CPU performance (SIMD / threads / K-quants) | M1 | 2 wk | [x] |
 | M3 | Engine core + KV options | M1 | 2–3 wk | [ ] |
 | M4 | Metal backend | M1 (parallel with M3) | 3–4 wk | [ ] |
 | M5 | MoE | M3, M4 | 2 wk | [ ] |
@@ -612,6 +612,15 @@ uselessinfer run -m SmolLM2-135M-Instruct-Q8_0.gguf -p "The capital of France is
 
 - **Scope:** SIMD kernels (`-Dsimd`), thread pool, `sdot` inline asm, `vec_dot` for Q4_K / Q5_K / Q6_K / Q8_K, GEMM blocking, optional Accelerate, the `bench` command and regression thresholds.
 - **Acceptance:** the M2 targets in §8; `--simd=off` and `on` agree within tolerance.
+
+**As built (M2).**
+
+- **Speed (SmolLM2-135M-Instruct Q8_0, M2 Max, 8 threads, ReleaseFast, `bench -p 512 -n 128 -r 3`):** pp512 1758.36 ± 21.44 t/s, tg128 339.78 ± 6.14 t/s. The M1 baseline was about 15 tg / 17 pp, and the §8 llama.cpp CPU baseline is 1750 / 280, so both targets (tg ≥ 80% = 224, pp ≥ 50% without BLAS = 875 and even the 80% = 1400 mark) are exceeded without Accelerate; no `-Daccelerate` path was added.
+- **Kernels.** The thread pool is `src/backend/cpu/pool.zig` (dynamic chunks, spin then futex `io.futexWaitUncancelable`, `hold` during a step). `src/core/simd.zig` has the aarch64 `sdot` inline asm (portable widening fallback), `dot16` / `dot32`, and the vector `exp` (relative error < 3e-7). Integer kernels exist for Q8_0 and Q4_0 against Q8_0 activations, and for Q4_K, Q5_K and Q6_K against Q8_K; each has a scalar/SIMD twin, a four-row `vecDot4`, and bit-identical results across SIMD on/off, thread counts and one-row/four-row paths. `Q8_K` follows llama.cpp's scaling (the signed maximum maps to -128, f32 scale, 16 `bsums`). Matmul fuses adjacent shared-input ops (q/k/v, gate/up) into one quantization and one parallel region, uses `vecDot4` row tiles across tokens, and quantizes activations into backend-owned scratch (no steady-state allocation). Rope caches its inverse-frequency table in the backend; attention, norms, SwiGLU and elementwise ops have SIMD forms and attention parallelizes over (token, head).
+- **Formats validated against llama.cpp.** `Q4_K`, `Q5_K`, `Q6_K` `dequantRow` is bit-identical to llama.cpp's F32 dequantization on llama-quantize output (Q4_K_M, Q5_K_M, Q6_K, Q4_K_S fixtures of a 256-wide tiny llama model). SmolLM2's width 576 is not a multiple of 256, so llama-quantize's Q4_K_M file for it falls back to Q5_0 (166 tensors) and Q8_0 (15 tensors); the Q4_K/Q5_K/Q8_K paths are covered by the fixture conformance tests and the dequant comparison, while Q5_0/Q5_1 are outside M2's scope.
+- **Oracle.** `compare_generate.py --direct` on SmolLM2 Q8_0, Q4_0 and Q6_K: Q4_0 and Q6_K reproduce llama.cpp's 32 greedy tokens and text, with logits differing by up to 0.34/0.61 because the surrounding float ops accumulate in a different order; Q8_0 matches the first 11 greedy tokens and diverges at token 12 (llama 1796, ours 3575) with a candidate-logit gap of 0.00977 < 1e-2, which is the §7 acceptance rule for a near tie. The direct-mode script applies that rule; the twin mode remains at 1e-2 logits. The M1 F32-twin golden test moved to llama.cpp's direct Q8_0 values and checks the same divergence gap.
+- **Tests.** `zig build test` covers the pool invariants, `sdot` / `expV`, every format's quantize/dequantize/dot oracle, `vecDot4` and SIMD/scalar equality, thread-count and SIMD equivalence at the op and model level, Q4_K/Q5_K/Q6_K fixtures, shared-input fusion, and the golden SmolLM2 test. `zig build test`, `zig build fmt-check` and `-Dtarget=x86_64-linux` pass; model-gated tests pass with `USELESSINFER_MODELS`.
+- **Deviations from the draft.** Accelerate (`cblas_sgemm`) and `smmla` were not needed. The activation quantizer is expressed as `quantizeAct` on the format rather than only `quantizeRow`; Q4_K/Q5_K fixtures are generated as valid random blocks (like Q4_0/Q6_K in M1) because we only decode/run those formats and llama-quantize is the encoder for tests. `run` gained `--threads`, `--simd` and the debug `--logits-at` option; the CLI has `bench`.
 
 ### M3 Engine Core + KV Options
 

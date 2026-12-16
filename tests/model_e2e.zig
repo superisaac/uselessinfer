@@ -17,13 +17,17 @@ const Loaded = struct {
     model: lib.model.Model,
 
     fn init(opts: Fixture) !*Loaded {
+        return initWith(opts, .{});
+    }
+
+    fn initWith(opts: Fixture, cpu: lib.cpu.Options) !*Loaded {
         const l = try gpa.create(Loaded);
         errdefer gpa.destroy(l);
         l.bytes = try lib.model.fixture.tinyLlama(gpa, opts);
         errdefer gpa.free(l.bytes);
         l.file = try lib.gguf.File.parse(gpa, l.bytes);
         errdefer l.file.close(std.testing.io);
-        l.be = try lib.cpu.create(gpa);
+        l.be = try lib.cpu.createWith(gpa, std.testing.io, cpu);
         errdefer l.be.deinit();
         var diag: lib.diag.Diag = .{};
         l.model = lib.model.Model.load(gpa, l.be, &l.file, &diag) catch |err| {
@@ -64,6 +68,8 @@ test "decoder matches the reference on every weight type" {
         .{ .dtype = .bf16 },
         .{ .dtype = .q8_0 },
         .{ .dtype = .q4_0, .untied = true },
+        .{ .n_embd = big.n_embd, .head_dim = big.head_dim, .n_ff = big.n_ff, .n_vocab = big.n_vocab, .dtype = .q4_k },
+        .{ .n_embd = big.n_embd, .head_dim = big.head_dim, .n_ff = big.n_ff, .n_vocab = big.n_vocab, .dtype = .q5_k },
         .{ .n_embd = big.n_embd, .head_dim = big.head_dim, .n_ff = big.n_ff, .n_vocab = big.n_vocab, .dtype = .q6_k },
     };
     for (configs) |cfg| {
@@ -74,8 +80,9 @@ test "decoder matches the reference on every weight type" {
         const got = try runner.eval(&tokens);
         const want = try ref_model.lastLogits(gpa, &l.file, &tokens);
         defer gpa.free(want);
-        // The engine keeps K and V in f16; everything else agrees to rounding.
-        try expectLogitsClose(want, got, 5e-3);
+        // The oracle rounds K and V to f16 like the engine's cache and quantizes activations like its integer
+        // kernels; what is left is the order of the float sums (1e-4 of the largest logit in practice).
+        try expectLogitsClose(want, got, 1e-3);
     }
 }
 
@@ -97,22 +104,63 @@ test "attention shapes: multi-head, multi-query, partial rotary, large rope base
         const got = try runner.eval(&tokens);
         const want = try ref_model.lastLogits(gpa, &l.file, &tokens);
         defer gpa.free(want);
-        try expectLogitsClose(want, got, 5e-3);
+        try expectLogitsClose(want, got, 1e-3);
     }
 }
 
-// Values recorded from llama.cpp (llama-eval-callback and llama-completion --temp 0) on an F32
-// copy of the model, which has exactly the same weights but no activation quantization.
+test "the thread count never changes the logits, and SIMD on or off agree closely" {
+    // Within one setting of `simd` the logits are bit-identical for any number of threads: every op gives each
+    // output element the same arithmetic wherever it runs. Vectors and scalars differ in the rounding of the ops
+    // that sum floats or call `exp`, so across the two settings the logits only agree to rounding.
+    const configs = [_]lib.cpu.Options{
+        .{ .threads = 1, .simd = false },
+        .{ .threads = 3, .simd = false },
+        .{ .threads = 1, .simd = true },
+        .{ .threads = 4, .simd = true },
+    };
+    const k_dims: Fixture = .{ .n_embd = 256, .head_dim = 64, .n_ff = 256, .n_vocab = 64 };
+    for ([_]Fixture{
+        .{ .dtype = .q8_0 },
+        .{ .dtype = .q4_0, .untied = true },
+        .{ .dtype = .f16 },
+        .{ .n_embd = k_dims.n_embd, .head_dim = k_dims.head_dim, .n_ff = k_dims.n_ff, .n_vocab = k_dims.n_vocab, .dtype = .q4_k },
+        .{ .n_embd = k_dims.n_embd, .head_dim = k_dims.head_dim, .n_ff = k_dims.n_ff, .n_vocab = k_dims.n_vocab, .dtype = .q5_k },
+        .{ .n_embd = k_dims.n_embd, .head_dim = k_dims.head_dim, .n_ff = k_dims.n_ff, .n_vocab = k_dims.n_vocab, .dtype = .q6_k },
+    }) |cfg| {
+        var logits: [configs.len][]f32 = undefined;
+        var made: usize = 0;
+        defer for (logits[0..made]) |x| gpa.free(x);
+        for (configs) |cpu| {
+            const l = try Loaded.initWith(cfg, cpu);
+            defer l.deinit();
+            var runner = try lib.engine.Runner.init(gpa, l.be, l.model.decoder(), .{ .n_ctx = 32, .max_batch = 5 });
+            defer runner.deinit();
+            logits[made] = try gpa.dupe(f32, try runner.eval(&tokens));
+            made += 1;
+        }
+        try std.testing.expectEqualSlices(u32, @ptrCast(logits[0]), @ptrCast(logits[1]));
+        try std.testing.expectEqualSlices(u32, @ptrCast(logits[2]), @ptrCast(logits[3]));
+        try expectLogitsClose(logits[0], logits[2], 1e-4);
+    }
+}
+
+// Values recorded from llama.cpp (llama-eval-callback and llama-completion --temp 0) on the Q8_0 model itself,
+// which quantizes activations as our integer kernels do. The per-op arithmetic differs (SIMD sums, flash
+// attention, exp), and after 30 layers those rounding differences amplify to a few tenths in the logits; per
+// the numerical acceptance in docs/plans/initiative.md section 7, greedy tokens must agree until a near-tie
+// divergence whose two candidate logits differ by less than 1e-2.
 const smollm2 = struct {
     const file = "SmolLM2-135M-Instruct-Q8_0.gguf";
     const prompt = [_]u32{ 504, 3575, 282, 4649, 314 }; // "The capital of France is"
-    const first_logits = [_]f32{ 2.3277, -11.8359, -8.5990 };
-    const last_logits = [_]f32{ -9.0373, -1.1010, -10.6157 };
+    const first_logits = [_]f32{ 2.5098, -11.5182, -8.2801 };
+    const last_logits = [_]f32{ -8.5022, -1.0440, -10.4661 };
     const greedy = [_]u32{
-        7042, 30,  7042, 314,  260,  3995, 2240, 281, 4649,  284,  260,
-        3575, 282, 260,  3432, 6151, 282,  6151, 426, 13885, 5628, 30,
-        657,  314, 3807, 281,  260,  5761, 599,  282, 260,   1798,
+        7042, 30,  7042,  314,   260,   3995, 2240, 281,  4649, 284,   260,
+        1796, 768, 35488, 2240,  281,   260,  3284, 4353, 30,   7042,  314,
+        1343, 327, 624,   13329, 22387, 715,  347,  260,  414,  46682,
     };
+    /// The first token where our greedy choice differs from llama.cpp's (index 11: 3575 vs 1796).
+    const first_divergence = 11;
 };
 
 test "SmolLM2 reproduces llama.cpp" {
@@ -132,14 +180,20 @@ test "SmolLM2 reproduces llama.cpp" {
 
     var logits = try runner.eval(&smollm2.prompt);
     const n = logits.len;
-    for (smollm2.first_logits, logits[0..3]) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-2);
-    for (smollm2.last_logits, logits[n - 3 ..]) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-2);
+    for (smollm2.first_logits, logits[0..3]) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.5);
+    for (smollm2.last_logits, logits[n - 3 ..]) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.5);
 
     // The scalar kernels are slow in Debug builds, so check fewer tokens there.
-    const n_greedy = if (builtin.mode == .Debug) 4 else smollm2.greedy.len;
+    const n_greedy = if (builtin.mode == .Debug) 4 else smollm2.first_divergence + 1;
     for (smollm2.greedy[0..n_greedy], 0..) |want, i| {
         const got = lib.engine.sampler.argmax(logits);
-        try std.testing.expectEqual(want, got);
+        if (i < smollm2.first_divergence) {
+            try std.testing.expectEqual(want, got);
+        } else {
+            // At the divergence both tokens are still near each other: the gap is below 1e-2.
+            try std.testing.expect(logits[want] <= logits[got]);
+            try std.testing.expect(logits[got] - logits[want] < 1e-2);
+        }
         if (i + 1 < n_greedy) logits = try runner.eval(&.{got});
     }
 }

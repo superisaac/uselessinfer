@@ -87,7 +87,11 @@ pub const DType = enum(u8) {
     i32,
     q8_0,
     q4_0,
+    q4_k,
+    q5_k,
     q6_k,
+    /// An activation-only format: 256-value blocks with an f32 scale and 16 partial sums.
+    q8_k,
 
     pub fn ggml(d: DType) GgmlType {
         return switch (d) {
@@ -97,7 +101,10 @@ pub const DType = enum(u8) {
             .i32 => .i32,
             .q8_0 => .q8_0,
             .q4_0 => .q4_0,
+            .q4_k => .q4_k,
+            .q5_k => .q5_k,
             .q6_k => .q6_k,
+            .q8_k => .q8_k,
         };
     }
 
@@ -109,7 +116,10 @@ pub const DType = enum(u8) {
             .i32 => .i32,
             .q8_0 => .q8_0,
             .q4_0 => .q4_0,
+            .q4_k => .q4_k,
+            .q5_k => .q5_k,
             .q6_k => .q6_k,
+            .q8_k => .q8_k,
             else => null,
         };
     }
@@ -154,6 +164,10 @@ test "names follow ggml" {
 test "DType rows" {
     try std.testing.expectEqual(@as(usize, 34 * 3), DType.q8_0.rowBytes(96));
     try std.testing.expectEqual(@as(usize, 4 * 7), DType.f32.rowBytes(7));
-    try std.testing.expect(DType.fromGgml(.q5_k) == null);
+    try std.testing.expectEqual(@as(usize, 144), DType.q4_k.rowBytes(256));
+    try std.testing.expectEqual(@as(usize, 176), DType.q5_k.rowBytes(256));
+    try std.testing.expectEqual(@as(usize, 292), DType.q8_k.rowBytes(256));
+    try std.testing.expect(DType.fromGgml(.q3_k) == null);
     try std.testing.expectEqual(DType.q6_k, DType.fromGgml(.q6_k).?);
+    try std.testing.expectEqual(DType.q5_k, DType.fromGgml(.q5_k).?);
 }

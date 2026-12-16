@@ -11,6 +11,47 @@ pub fn matmul(out: []f32, x: []const f32, w: []const f32, n_in: usize, n_out: us
     };
 }
 
+/// What a quantized-weight matmul sees as its input: the activations quantized to Q8_0 (blocks of 32 values, scale
+/// max|x| / 127 stored as f16, round half away from zero) and decoded again. Written out here, independently of the
+/// engine's quantizer, so that the two check each other.
+pub fn roundTripQ8_0(x: []f32) void {
+    std.debug.assert(x.len % 32 == 0);
+    var b: usize = 0;
+    while (b < x.len) : (b += 32) {
+        const block = x[b..][0..32];
+        var amax: f32 = 0;
+        for (block) |v| amax = @max(amax, @abs(v));
+        const d = amax / 127;
+        const id: f32 = if (d != 0) 1 / d else 0;
+        const stored: f32 = @as(f16, @floatCast(d));
+        for (block) |*v| v.* = std.math.clamp(@round(v.* * id), -127, 127) * stored;
+    }
+}
+
+/// What a K-quant weight matmul sees as its input: the activations quantized to Q8_K (llama.cpp's scaling:
+/// the signed maximum maps to -128, `d = -max / 128`, round half away from zero) and decoded again.
+pub fn roundTripQ8_K(x: []f32) void {
+    std.debug.assert(x.len % 256 == 0);
+    var b: usize = 0;
+    while (b < x.len) : (b += 256) {
+        const block = x[b..][0..256];
+        var amax: f32 = 0;
+        var max: f32 = 0;
+        for (block) |v| {
+            if (amax < @abs(v)) {
+                amax = @abs(v);
+                max = v;
+            }
+        }
+        const iscale: f32 = if (max != 0) -128 / max else 0;
+        const d: f32 = if (iscale != 0) 1 / iscale else 0;
+        for (block) |*v| {
+            const q: f32 = @min(@max(@round(v.* * iscale), -128), 127);
+            v.* = d * q;
+        }
+    }
+}
+
 pub fn rmsnorm(out: []f32, x: []const f32, w: ?[]const f32, n: usize, rows: usize, eps: f32) void {
     for (0..rows) |r| {
         var ss: f64 = 0;
@@ -82,6 +123,30 @@ pub fn attention(gpa: std.mem.Allocator, out: []f32, q: []const f32, k: []const 
             out[h * a.dv + d] = @floatCast(acc / sum);
         }
     }
+}
+
+test "q8_0 round trip oracle on a hand-checked block" {
+    var x: [64]f32 = @splat(0);
+    // First block: scale 127 / 127 = 1 (exactly representable), so values land on integers, ties away from zero.
+    x[0] = 127;
+    x[1] = -63.5;
+    x[2] = 0.4;
+    x[3] = 2.5;
+    // Second block: scale 254 / 127 = 2.
+    x[32] = -254;
+    x[33] = 3; // 1.5 steps: rounds to 2 steps
+    var y = x;
+    roundTripQ8_0(&y);
+    try std.testing.expectEqual(@as(f32, 127), y[0]);
+    try std.testing.expectEqual(@as(f32, -64), y[1]);
+    try std.testing.expectEqual(@as(f32, 0), y[2]);
+    try std.testing.expectEqual(@as(f32, 3), y[3]);
+    try std.testing.expectEqual(@as(f32, -254), y[32]);
+    try std.testing.expectEqual(@as(f32, 4), y[33]);
+    try std.testing.expectEqual(@as(f32, 0), y[40]); // zeros stay zero
+    var zeros: [32]f32 = @splat(0); // an all-zero block has no scale
+    roundTripQ8_0(&zeros);
+    for (zeros) |v| try std.testing.expectEqual(@as(f32, 0), v);
 }
 
 test "attention oracle on a hand-checked case" {

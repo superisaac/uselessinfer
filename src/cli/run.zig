@@ -15,6 +15,8 @@ pub const usage =
     \\  -n, --n-predict <n>      tokens to generate (default 128)
     \\  -c, --ctx-size <n>       context size (default: the model's, at most 4096)
     \\  -b, --batch-size <n>     prompt tokens evaluated per step (default 512)
+    \\  -t, --threads <n>        threads (default: the performance cores of this machine)
+    \\      --simd <on|off>      vector kernels (default on)
     \\      --temp <t>           sampling temperature; 0 is greedy (default 0.8)
     \\      --top-k <k>          keep the k likeliest tokens; 0 disables (default 40)
     \\      --top-p <p>          nucleus sampling threshold; 1 disables (default 0.95)
@@ -24,6 +26,7 @@ pub const usage =
     \\      --no-echo            do not print the prompt before the generated text
     \\      --prompt-ids <a,b,c> debug: use these token ids as the prompt and print token ids
     \\      --logits-stats       debug: print the first, last and summed logits of the prompt
+    \\      --logits-at <ids>    debug: print the logits of these token ids (comma separated)
     \\  -h, --help               show this help
     \\
 ;
@@ -35,6 +38,8 @@ const Options = struct {
     n_predict: u32 = 128,
     n_ctx: u32 = 0,
     batch: u32 = 512,
+    threads: u32 = 0,
+    simd: bool = true,
     temp: f32 = 0.8,
     top_k: u32 = 40,
     top_p: f32 = 0.95,
@@ -43,6 +48,7 @@ const Options = struct {
     system: ?[]const u8 = null,
     echo: bool = true,
     logits_stats: bool = false,
+    logits_at: ?[]const u8 = null,
 };
 
 fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
@@ -64,6 +70,10 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.n_ctx = a.int(u32, arg);
         } else if (args_util.is(arg, "-b", "--batch-size")) {
             o.batch = a.int(u32, arg);
+        } else if (args_util.is(arg, "-t", "--threads")) {
+            o.threads = a.int(u32, arg);
+        } else if (args_util.is(arg, "", "--simd")) {
+            o.simd = a.onOff(arg);
         } else if (args_util.is(arg, "", "--temp")) {
             o.temp = a.float(arg);
         } else if (args_util.is(arg, "", "--top-k")) {
@@ -80,6 +90,8 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.echo = false;
         } else if (args_util.is(arg, "", "--logits-stats")) {
             o.logits_stats = true;
+        } else if (args_util.is(arg, "", "--logits-at")) {
+            o.logits_at = a.value(arg);
         } else {
             fail("run: unknown option '{s}' (try run --help)", .{arg});
         }
@@ -103,7 +115,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
 
     var file = lib.gguf.File.open(gpa, io, path) catch |err| fail("cannot read '{s}': {t}", .{ path, err });
     defer file.close(io);
-    const be = try lib.cpu.create(gpa);
+    const be = try lib.cpu.createWith(gpa, io, .{ .threads = o.threads, .simd = o.simd });
     defer be.deinit();
     var diag: lib.diag.Diag = .{};
     var model = lib.model.Model.load(gpa, be, &file, &diag) catch |err|
@@ -149,6 +161,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
     var logits = runner.eval(prompt.items) catch |err| fail("evaluation failed: {t}", .{err});
     const t_prompt = std.Io.Timestamp.now(io, .awake);
     if (o.logits_stats) printLogitsStats(logits);
+    if (o.logits_at) |list| try printLogitsAt(gpa, list, logits);
 
     var n_gen: u32 = 0;
     while (n_gen < o.n_predict) {
@@ -235,6 +248,16 @@ fn printLogitsStats(logits: []const f32) void {
     std.debug.print("logits[{d}]: {d:.4} {d:.4} {d:.4} ... {d:.4} {d:.4} {d:.4} sum = {d:.6}\n", .{
         n, logits[0], logits[1], logits[2], logits[n - 3], logits[n - 2], logits[n - 1], sum,
     });
+}
+
+fn printLogitsAt(gpa: std.mem.Allocator, list: []const u8, logits: []const f32) !void {
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(gpa);
+    try parseIds(gpa, list, &ids);
+    for (ids.items) |id| {
+        if (id >= logits.len) fail("--logits-at: token {d} is outside the vocabulary ({d})", .{ id, logits.len });
+        std.debug.print("logits_at[{d}] = {d:.6}\n", .{ id, logits[id] });
+    }
 }
 
 fn printStats(what: []const u8, n: usize, d: std.Io.Duration) void {

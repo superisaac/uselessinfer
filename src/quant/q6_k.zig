@@ -3,6 +3,8 @@
 //! high 2 bits in `qh`; the block is processed as two halves of 128 values.
 const std = @import("std");
 const formats = @import("formats.zig");
+const simd = @import("../core/simd.zig");
+const q8_k = @import("q8_k.zig");
 
 pub const block_elems = 256;
 
@@ -17,7 +19,14 @@ comptime {
     std.debug.assert(@sizeOf(Block) == 210);
 }
 
-pub const format: formats.Format = .{ .dequantRow = dequantRow, .dotF32 = dotF32, .quantizeRow = null };
+pub const format: formats.Format = .{
+    .dequantRow = dequantRow,
+    .dotF32 = dotF32,
+    .quantizeRow = null,
+    .dot_type = .q8_k,
+    .vecDot = .{ .scalar = Kernels(false).vecDot, .simd = Kernels(simd.enabled).vecDot },
+    .vecDot4 = .{ .scalar = Kernels(false).vecDot4, .simd = Kernels(simd.enabled).vecDot4 },
+};
 
 fn dequantBlock(b: *const Block, y: *[block_elems]f32) void {
     const d: f32 = b.d;
@@ -82,6 +91,95 @@ test "q6_k decoding matches the closed-form layout" {
     var y: [512]f32 = undefined;
     dequantRow(&enc, &y, 512);
     for (0..2) |b| for (0..256) |e| try std.testing.expectEqual(element(&blocks[b], e), y[b * 256 + e]);
+}
+
+/// Integer kernels against Q8_K activations. The block is processed in its 16 groups of 16 values so that
+/// each group's exact integer sum is scaled once, and the `-32` offset of the 6-bit quants is corrected with
+/// the activation's precomputed group sum (`bsums`).
+pub fn Kernels(comptime use_simd: bool) type {
+    return struct {
+        fn addBlock(w: *const Block, x: *const q8_k.Block, acc: *f32) void {
+            const d = @as(f32, w.d) * x.d;
+            for (0..2) |half| {
+                const ql = w.ql[half * 64 ..];
+                const qh = w.qh[half * 32 ..];
+                const sc = w.scales[half * 8 ..];
+                for (0..8) |g| {
+                    const quad = g / 2;
+                    const l0 = (g % 2) * 16;
+                    var qv: [16]i8 = undefined;
+                    for (0..16) |i| {
+                        const l = l0 + i;
+                        const byte = ql[(quad & 1) * 32 + l];
+                        const low: u8 = if (quad < 2) byte & 0x0F else byte >> 4;
+                        const high: u8 = (qh[l] >> @intCast(quad * 2)) & 3;
+                        qv[i] = @intCast(low | (high << 4));
+                    }
+                    const xg: *const [16]i8 = @ptrCast(x.qs[(half * 8 + g) * 16 ..].ptr);
+                    const isum = simd.dot16(use_simd, &qv, xg) - 32 * @as(i32, x.bsums[half * 8 + g]);
+                    acc.* += d * @as(f32, @floatFromInt(sc[g])) * @as(f32, @floatFromInt(isum));
+                }
+            }
+        }
+
+        pub fn vecDot(row: [*]const u8, act: [*]const u8, n: usize) f32 {
+            const w: [*]const Block = @ptrCast(@alignCast(row));
+            const x: [*]const q8_k.Block = @ptrCast(@alignCast(act));
+            var sum: f32 = 0;
+            for (0..n / block_elems) |b| addBlock(&w[b], &x[b], &sum);
+            return sum;
+        }
+
+        pub fn vecDot4(rows: [*]const u8, stride: usize, act: [*]const u8, n: usize, out: *[4]f32) void {
+            var sums: [4]f32 = @splat(0);
+            const x: [*]const q8_k.Block = @ptrCast(@alignCast(act));
+            for (0..n / block_elems) |b| {
+                const xb = &x[b];
+                inline for (0..4) |r| {
+                    const w: [*]const Block = @ptrCast(@alignCast(rows + r * stride));
+                    addBlock(&w[b], xb, &sums[r]);
+                }
+            }
+            out.* = sums;
+        }
+    };
+}
+
+test "q6_k integer dot, vecDot4 and SIMD equal the decoded oracle" {
+    var prng = std.Random.DefaultPrng.init(55);
+    const r = prng.random();
+    const n = 512;
+    var wbytes: [4 * (n / 256) * 210]u8 align(8) = undefined;
+    const blocks: [*]Block = @ptrCast(&wbytes);
+    for (blocks[0 .. wbytes.len / 210]) |*blk| {
+        r.bytes(&blk.ql);
+        r.bytes(&blk.qh);
+        for (&blk.scales) |*s| s.* = r.intRangeAtMost(i8, -8, 8);
+        blk.d = @floatCast(0.005 + r.float(f32) * 0.01);
+    }
+    var x: [n]f32 = undefined;
+    for (&x) |*v| v.* = r.floatNorm(f32) * 2;
+    var xq: [n / 256 * 292]u8 align(8) = undefined;
+    q8_k.format.quantizeRow.?(&x, &xq, n);
+    var out: [4]f32 = undefined;
+    Kernels(true).vecDot4(&wbytes, (n / 256) * 210, &xq, n, &out);
+    for (0..4) |row| {
+        const rowp: [*]const u8 = @ptrCast(&wbytes[row * (n / 256) * 210]);
+        const single = Kernels(true).vecDot(rowp, &xq, n);
+        try std.testing.expectEqual(@as(u32, @bitCast(single)), @as(u32, @bitCast(out[row])));
+        try std.testing.expectEqual(@as(u32, @bitCast(single)), @as(u32, @bitCast(Kernels(false).vecDot(rowp, &xq, n))));
+        var dec: [n]f32 = undefined;
+        dequantRow(rowp, &dec, n);
+        var xd: [n]f32 = undefined;
+        q8_k.dequantRow(&xq, &xd, n);
+        var want: f64 = 0;
+        var mag: f64 = 0;
+        for (0..n) |i| {
+            want += @as(f64, dec[i]) * xd[i];
+            mag += @abs(@as(f64, dec[i]) * xd[i]);
+        }
+        try std.testing.expect(@abs(@as(f64, single) - want) <= 1e-5 * mag + 1e-6);
+    }
 }
 
 test "q6_k dot equals dot of the decoded row" {

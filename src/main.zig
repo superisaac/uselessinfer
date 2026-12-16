@@ -1,6 +1,7 @@
 //! uselessinfer command line interface.
 const std = @import("std");
 const uselessinfer = @import("uselessinfer");
+const bench = @import("cli/bench.zig");
 const run = @import("cli/run.zig");
 const tokenize = @import("cli/tokenize.zig");
 
@@ -42,6 +43,7 @@ pub fn main(init: std.process.Init) !void {
         .inspect => try inspect(init, out, args[2..]),
         .run => try run.main(init, out, args[2..]),
         .tokenize => try tokenize.main(init, out, args[2..]),
+        .bench => try bench.main(init, out, args[2..]),
         else => fail("'{s}' is not implemented yet (see docs/plans/initiative.md)", .{@tagName(cmd)}, 1),
     }
 }
@@ -65,6 +67,7 @@ fn isFlag(arg: []const u8, short: []const u8, long: []const u8) bool {
 
 test {
     _ = @import("cli/args.zig");
+    _ = bench;
     _ = run;
     _ = tokenize;
 }
