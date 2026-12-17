@@ -14,6 +14,10 @@ pub const gguf = @import("gguf/gguf.zig");
 pub const tokenizer = @import("tokenizer/tokenizer.zig");
 pub const backend = @import("backend/backend.zig");
 pub const cpu = @import("backend/cpu/cpu.zig");
+/// The Metal backend; a stub that cannot be created in a build without `-Dmetal`.
+pub const metal = @import("backend/metal/select.zig").impl;
+pub const fallback = @import("backend/fallback.zig");
+pub const choose = @import("backend/choose.zig");
 pub const diag = @import("core/diag.zig");
 pub const model = @import("model/model.zig");
 pub const kv = @import("kv/kv.zig");

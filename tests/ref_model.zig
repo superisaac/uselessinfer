@@ -33,11 +33,12 @@ fn load(gpa: Allocator, f: *const lib.gguf.File, name: []const u8) ![]f32 {
     return (try loadWeight(gpa, f, name)).values;
 }
 
-/// out = w * x for one token, with the activations seen the way the weight's kernel sees them.
-fn matmul(gpa: Allocator, out: []f32, x: []const f32, w: Weight, n_in: usize, n_out: usize) !void {
+/// out = w * x for one token, with the activations seen the way the weight's kernel sees them (`quantize_acts`: an integer
+/// kernel sees them rounded to its activation format; a backend that keeps them in f32 sees them as they are).
+fn matmul(gpa: Allocator, out: []f32, x: []const f32, w: Weight, n_in: usize, n_out: usize, quantize_acts: bool) !void {
     const seen = try gpa.dupe(f32, x);
     defer gpa.free(seen);
-    if (w.dot_type) |act_type| switch (act_type) {
+    if (w.dot_type) |act_type| if (quantize_acts) switch (act_type) {
         .q8_0 => ref.roundTripQ8_0(seen),
         .q8_k => ref.roundTripQ8_K(seen),
         else => return error.UnsupportedType,
@@ -55,6 +56,9 @@ pub const Options = struct {
     dtype_v: ref.CacheType = .f16,
     /// Attention window of each layer (0 = all); layers beyond the list attend to everything.
     windows: []const u32 = &.{},
+    /// Round the activations that meet a weight with an integer kernel to that kernel's format (the CPU backend does; a
+    /// GPU that keeps them in f32 does not).
+    quantize_acts: bool = true,
 };
 
 /// Logits of the token after `tokens` (the sequence starts at position 0).
@@ -114,9 +118,9 @@ pub fn lastLogitsWith(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u
             const x = xs[pos * n_embd ..][0..n_embd];
             const position: f64 = @floatFromInt(pos);
             ref.rmsnorm(h, x, attn_norm, n_embd, 1, eps);
-            try matmul(arena, q, h, wq, n_embd, q_dim);
-            try matmul(arena, ck[pos * kv_dim ..][0..kv_dim], h, wk, n_embd, kv_dim);
-            try matmul(arena, cv[pos * kv_dim ..][0..kv_dim], h, wv, n_embd, kv_dim);
+            try matmul(arena, q, h, wq, n_embd, q_dim, opts.quantize_acts);
+            try matmul(arena, ck[pos * kv_dim ..][0..kv_dim], h, wk, n_embd, kv_dim, opts.quantize_acts);
+            try matmul(arena, cv[pos * kv_dim ..][0..kv_dim], h, wv, n_embd, kv_dim, opts.quantize_acts);
             for (0..n_head) |hh| ref.rope(q[hh * hd ..][0..hd], position, rope_dims, false, base, rope_scale, null);
             for (0..n_kv) |hh| ref.rope(ck[pos * kv_dim + hh * hd ..][0..hd], position, rope_dims, false, base, rope_scale, null);
             // The engine's cache holds K and V in its element type (f16 by default): the oracle sees what the cache
@@ -132,21 +136,21 @@ pub fn lastLogitsWith(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u
                 .scale = 1 / @sqrt(@as(f32, @floatFromInt(hd))),
                 .window = if (l < opts.windows.len) opts.windows[l] else 0,
             });
-            try matmul(arena, proj, attn, wo, q_dim, n_embd);
+            try matmul(arena, proj, attn, wo, q_dim, n_embd, opts.quantize_acts);
             for (x, proj) |*a, b| a.* += b;
 
             ref.rmsnorm(h, x, ffn_norm, n_embd, 1, eps);
-            try matmul(arena, gate, h, wg, n_embd, n_ff);
-            try matmul(arena, up, h, wu, n_embd, n_ff);
+            try matmul(arena, gate, h, wg, n_embd, n_ff, opts.quantize_acts);
+            try matmul(arena, up, h, wu, n_embd, n_ff, opts.quantize_acts);
             for (gate, up) |*g, u| g.* = @floatCast(ref.silu(g.*) * u);
-            try matmul(arena, proj, gate, wd, n_ff, n_embd);
+            try matmul(arena, proj, gate, wd, n_ff, n_embd, opts.quantize_acts);
             for (x, proj) |*a, b| a.* += b;
         }
     }
     const last = xs[(tokens.len - 1) * n_embd ..][0..n_embd];
     ref.rmsnorm(h, last, out_norm, n_embd, 1, eps);
     const logits = try gpa.alloc(f32, n_vocab);
-    try matmul(gpa, logits, h, output, n_embd, n_vocab);
+    try matmul(gpa, logits, h, output, n_embd, n_vocab, opts.quantize_acts);
     return logits;
 }
 

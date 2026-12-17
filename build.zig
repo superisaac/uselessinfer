@@ -22,6 +22,13 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     mod.addOptions("build_options", opts);
+    if (metal) {
+        // The Objective-C shim over Metal; Zig declares its functions itself, so nothing else is needed.
+        mod.addCSourceFile(.{ .file = b.path("src/backend/metal/shim.m"), .flags = &.{"-fobjc-arc"} });
+        mod.linkFramework("Metal", .{});
+        mod.linkFramework("Foundation", .{});
+        mod.link_libc = true;
+    }
 
     const exe = b.addExecutable(.{
         .name = "uselessinfer",

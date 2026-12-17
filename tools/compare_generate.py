@@ -3,6 +3,7 @@
 
   python3 -I tools/compare_generate.py MODEL.gguf [-n 32] [-p "The capital of France is"]
                                        [--direct] [--twin-type F32] [--bin ./zig-out/bin/uselessinfer]
+                                       [--backend cpu|metal|auto] [--ref-gpu]
 
 llama.cpp quantizes activations before it multiplies with quantized weights, and so do the integer kernels of
 uselessinfer (M2) for every quantized weight type. With --direct the oracle is llama.cpp running the very same
@@ -23,6 +24,12 @@ Checks (exit status 0 when all pass):
     the first divergence is a near tie (candidate logits within 1e-2);
   * the text of `uselessinfer run -p` (our tokenizer and detokenizer) equals llama.cpp's text.
 
+With --backend metal the same checks run on the GPU. It keeps activations in f32 and decodes the weights as it reads them,
+so the check against the F32 twin (no --direct) is the sharp one for it: same weights, no activation noise on either side.
+--direct against llama.cpp's CPU path compares it with an engine that rounds activations to Q8_0, which moves a logit by a
+few tenths and can flip a greedy token that is not a near tie in the exact computation; use --ref-gpu to run llama.cpp on
+its own GPU backend instead (also f32/f16 activations), the fair reference of a --direct run of ours on the GPU.
+
 Standard library only; build first with `zig build -Doptimize=ReleaseFast`.
 """
 import argparse
@@ -33,6 +40,8 @@ import sys
 import tempfile
 
 THREADS = "4"
+BACKEND = []  # ["--backend", name] when the user picked one
+REF_NGL = "0"  # layers llama.cpp offloads to its GPU backend ("99" with --ref-gpu)
 NUM = r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)"
 
 
@@ -62,7 +71,7 @@ def prompt_ids(model, prompt):
 
 
 def reference_logits(twin, prompt):
-    r = run(["llama-eval-callback", "-m", twin, "-p", prompt, "-ngl", "0", "-t", THREADS])
+    r = run(["llama-eval-callback", "-m", twin, "-p", prompt, "-ngl", REF_NGL, "-t", THREADS])
     out = r.stdout + r.stderr
     m = re.search(
         r"result_output = .*?\n\s*\[\s*\[\s*\[\s*" + r",\s*".join([NUM] * 3) + r",\s*\.\.\.,\s*" + r",\s*".join([NUM] * 3)
@@ -77,7 +86,7 @@ def reference_logits(twin, prompt):
 
 
 def reference_tokens(twin, tokenizer_model, prompt, n):
-    r = run(["llama-completion", "-m", twin, "-p", prompt, "-n", str(n), "--temp", "0", "-no-cnv", "-ngl", "0", "-t", THREADS,
+    r = run(["llama-completion", "-m", twin, "-p", prompt, "-n", str(n), "--temp", "0", "-no-cnv", "-ngl", REF_NGL, "-t", THREADS,
              "--no-display-prompt"])
     text = r.stdout
     ids = prompt_ids_raw(tokenizer_model, text)
@@ -92,7 +101,7 @@ def prompt_ids_raw(model, text):
 
 
 def mine(binary, model, ids, n):
-    r = run([binary, "run", "-m", model, "--prompt-ids", ",".join(map(str, ids)), "-n", str(n), "--temp", "0", "--logits-stats", "-t", THREADS])
+    r = run([binary, "run", "-m", model, "--prompt-ids", ",".join(map(str, ids)), "-n", str(n), "--temp", "0", "--logits-stats", "-t", THREADS] + BACKEND)
     m = re.search(
         r"logits\[\d+\]: " + " ".join([NUM] * 3) + r" \.\.\. " + " ".join([NUM] * 3) + r" sum = " + NUM, r.stderr
     )
@@ -106,7 +115,7 @@ def mine(binary, model, ids, n):
 def mine_logits_at(binary, model, ids, wanted):
     """Our logits of the listed token ids after evaluating `ids`."""
     r = run([binary, "run", "-m", model, "--prompt-ids", ",".join(map(str, ids)), "-n", "0", "--temp", "0",
-             "--logits-at", ",".join(map(str, wanted)), "-t", THREADS])
+             "--logits-at", ",".join(map(str, wanted)), "-t", THREADS] + BACKEND)
     if r.returncode != 0:
         sys.exit(f"uselessinfer run --logits-at failed (status {r.returncode}):\n{r.stderr[-2000:]}")
     out = {}
@@ -117,7 +126,7 @@ def mine_logits_at(binary, model, ids, wanted):
 
 def mine_text(binary, model, prompt, n):
     """The generated text of `run -p`, which tokenizes the prompt itself and detokenizes the output."""
-    r = run([binary, "run", "-m", model, "-p", prompt, "-n", str(n), "--temp", "0", "--no-echo", "-t", THREADS])
+    r = run([binary, "run", "-m", model, "-p", prompt, "-n", str(n), "--temp", "0", "--no-echo", "-t", THREADS] + BACKEND)
     if r.returncode != 0:
         sys.exit(f"uselessinfer run -p failed (status {r.returncode}):\n{r.stderr[-2000:]}")
     return r.stdout
@@ -133,9 +142,13 @@ def main():
     ap.add_argument("--bin", default="./zig-out/bin/uselessinfer")
     ap.add_argument("--logit-tol", type=float, default=None, help="largest allowed logit difference (default 1e-2, or 1.0 with --direct)")
     ap.add_argument("--threads", default="4", help="threads of both programs (default 4)")
+    ap.add_argument("--ref-gpu", action="store_true", help="run llama.cpp on its GPU backend (-ngl 99) instead of the CPU")
+    ap.add_argument("--backend", default=None, choices=["cpu", "metal", "auto"], help="the backend of uselessinfer (default: its own)")
     a = ap.parse_args()
-    global THREADS
+    global THREADS, BACKEND, REF_NGL
     THREADS = str(a.threads)
+    REF_NGL = "99" if a.ref_gpu else "0"
+    BACKEND = ["--backend", a.backend] if a.backend else []
     if a.logit_tol is None:
         a.logit_tol = 1e-2 if not a.direct else 1.0
 

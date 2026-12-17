@@ -19,6 +19,7 @@ zig build run -- <args>                     # run the CLI, e.g. -- inspect model
 zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 3 -t 8   # pp / tg throughput (llama-bench style)
 zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 5 -t 8 --parallel 8   # the engine with 8 requests at once (aggregate t/s)
 zig-out/bin/uselessinfer run -m MODEL.gguf -p "..." -n 64 --temp 0 --parallel 4     # 4 requests at once; --kv-* choose the cache
+zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 5 --backend metal --profile   # the GPU; --profile: GPU time per step
 zig build fmt-check                         # formatting check (CI); `zig build fmt` rewrites files
 zig build -Dtarget=x86_64-linux             # cross-compile check
 USELESSINFER_MODELS=<dir> zig build test    # also run tests that need real GGUF models (skipped when unset)
@@ -30,6 +31,8 @@ Oracle scripts (standard-library Python, run from the repo root after `zig build
 python3 -I tools/compare_llama.py inspect MODEL.gguf        # metadata and tensor table vs llama-gguf
 python3 -I tools/compare_llama.py tokenize MODEL.gguf       # about 2000 generated prompts vs llama-tokenize
 python3 -I tools/compare_generate.py MODEL.gguf -n 32       # last-token logits, greedy tokens and text vs llama.cpp
+python3 -I tools/compare_generate.py MODEL.gguf -n 32 --backend metal            # ours on the GPU, vs the F32 twin
+python3 -I tools/compare_generate.py MODEL.gguf -n 32 --backend metal --direct --ref-gpu   # vs llama.cpp's Metal run
 ```
 
 Both engines quantize activations before multiplying with quantized weights (M2's integer kernels), so
@@ -40,11 +43,22 @@ the surrounding ops differs, so direct runs use the acceptance rule of `initiati
 agree up to a first divergence whose candidate logits are within 1e-2.
 Model-gated tests are slow in Debug builds; use `-Doptimize=ReleaseFast` for them.
 
+The Metal backend keeps activations in f32 (it does not round them to Q8 like the CPU and llama.cpp's CPU path), so check
+it against the F32 twin or with `--direct --ref-gpu`; `--direct` against llama.cpp's CPU path shows the rounding noise of
+that path and can fail the near-tie rule. A short prompt only exercises the per-token attention kernel: pass `-p` with 100
+or more tokens to run the prefill kernel (`attention_mm`) end to end.
+
 The tokenizer tests also read three of llama.cpp's public vocabulary-only files (`ggml-vocab-llama-bpe.gguf`,
 `ggml-vocab-qwen2.gguf`, `ggml-vocab-starcoder.gguf`, from the `models/` directory of the llama.cpp repository) from
 `USELESSINFER_MODELS`; `compare_llama.py tokenize` accepts such files too. Treat downloaded files as untrusted data.
 
 Build switches: `-Dmetal` (default on for macOS), `-Dsimd` (default on), `-Dcuda` (reserved stub).
+Metal debugging: `USELESSINFER_METAL_SERIAL=1` runs the dispatches of a step one after another (no barrier analysis); try it
+first when a GPU result looks wrong. Tests that need a GPU skip themselves on a machine without one. `tests/target.zig`
+parameterizes the model and engine tests over `cpu` (bit-exact) and `metal` (a tolerance); `tests/metal.zig` runs the
+backend conformance suite on the GPU. Two things learned the hard way: a `simdgroup_barrier` does not order lane accesses
+against `simdgroup_load` / `simdgroup_store` (use `threadgroup_barrier`, with all simdgroups on the same path), and the
+conformance harness poisons the workspace with NaN so that a read of memory nothing wrote shows.
 llama.cpp tools (`llama-cli`, `llama-tokenize`, `llama-eval-callback`, `llama-bench`) are the reference oracle for tests.
 
 ## Architecture: four extension seams

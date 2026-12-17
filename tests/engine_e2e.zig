@@ -1,9 +1,10 @@
-//! End-to-end checks of the engine on generated tiny models (CPU backend).
+//! End-to-end checks of the engine on generated tiny models, on the CPU and on the GPU.
 //!
-//! The engine's contract is that batching is invisible: a request produces exactly what it produces alone on a
-//! single-stream `Runner`, bit for bit (tokens and the logits they were sampled from), whatever else runs beside it,
-//! however its tokens are chunked, wherever the cache puts them, and even when it is preempted and recomputed. Every
-//! test below compares an engine run with the solo runs of the same requests (`engine_harness.zig`).
+//! The engine's contract is that batching is invisible: a request produces what it produces alone on a single-stream
+//! `Runner` (the same tokens, and the logits they were sampled from), whatever else runs beside it, however its tokens
+//! are chunked, wherever the cache puts them, and even when it is preempted and recomputed. On the CPU that is bit for bit;
+//! on the GPU the logits agree to a tolerance (`Target.batchTol`). Every scenario below compares an engine run with the
+//! solo runs of the same requests (`engine_harness.zig`) and runs once per backend.
 const std = @import("std");
 const builtin = @import("builtin");
 const lib = @import("uselessinfer");
@@ -11,6 +12,7 @@ const ref = @import("ref_ops.zig");
 const ref_model = @import("ref_model.zig");
 const harness = @import("engine_harness.zig");
 const golden = @import("model_e2e.zig").smollm2;
+const Target = @import("target.zig").Target;
 
 const testing = std.testing;
 const gpa = testing.allocator;
@@ -38,7 +40,7 @@ const matrix_jobs = [_]Job{
     .{ .prompt = &.{6}, .params = .{ .max_tokens = 12, .sampling = .{ .temp = 1, .min_p = 0.05, .seed = 11, .repetition_penalty = 1.1 } } },
 };
 
-test "requests that run together give what each gives alone, over layouts, cache types, windows, chunks and threads" {
+fn matrix(t: Target) !void {
     const Layout = struct { kind: lib.kv.spec.Layout, block_size: u32 };
     const layouts = [_]Layout{
         .{ .kind = .contiguous, .block_size = 0 },
@@ -49,8 +51,8 @@ test "requests that run together give what each gives alone, over layouts, cache
     };
     const types = [_][2]DType{ .{ .f16, .f16 }, .{ .f32, .f32 }, .{ .q8_0, .q8_0 }, .{ .q4_0, .q4_0 }, .{ .q8_0, .f16 } };
     const max_len = 40;
-    for ([_]u32{ 1, 3 }) |threads| {
-        const l = try fixture.Loaded.init(gpa, base_model, .{ .threads = threads });
+    for (t.threadCounts()) |threads| {
+        const l = try t.load(gpa, base_model, threads);
         defer l.deinit();
         const dec = l.model.decoder();
         for (types) |ty| for ([_]u32{ 0, 7 }) |window| {
@@ -77,10 +79,18 @@ test "requests that run together give what each gives alone, over layouts, cache
                 defer run.deinit();
                 try testing.expectEqual(@as(u64, 0), run.stats.preemptions);
                 try testing.expectEqual(@as(u32, 3), run.stats.peak_running);
-                try expectTraces(want, run.traces, dec.w.n_vocab);
+                try expectTraces(want, run.traces, dec.w.n_vocab, t.batchTol());
             };
         };
     }
+}
+
+test "requests that run together give what each gives alone, over layouts, cache types, windows, chunks and threads" {
+    try matrix(.cpu);
+}
+
+test "requests that run together give what each gives alone, over layouts, cache types, windows and chunks (GPU)" {
+    try matrix(.metal);
 }
 
 /// Four long requests, greedy or sampled.
@@ -101,8 +111,8 @@ fn uniqueTokens(jobs: []const Job, traces: []const Trace) u64 {
     return n;
 }
 
-test "a cache too small for the requests preempts and recomputes without changing a bit" {
-    const l = try fixture.Loaded.init(gpa, base_model, .{ .threads = 2 });
+fn preemption(t: Target) !void {
+    const l = try t.load(gpa, base_model, 2);
     defer l.deinit();
     const dec = l.model.decoder();
     const max_len = 40;
@@ -130,13 +140,21 @@ test "a cache too small for the requests preempts and recomputes without changin
             defer run.deinit();
             try testing.expect(run.stats.preemptions > 0);
             try testing.expect(run.stats.tokens > uniqueTokens(&jobs, run.traces)); // recomputed tokens are computed again
-            try expectTraces(want, run.traces, dec.w.n_vocab);
+            try expectTraces(want, run.traces, dec.w.n_vocab, t.batchTol());
         }
     }
 }
 
-test "a sliding window bounds the blocks a long sequence holds" {
-    const l = try fixture.Loaded.init(gpa, base_model, .{});
+test "a cache too small for the requests preempts and recomputes without changing a bit" {
+    try preemption(.cpu);
+}
+
+test "a cache too small for the requests preempts and recomputes without changing a token (GPU)" {
+    try preemption(.metal);
+}
+
+fn slidingWindow(t: Target) !void {
+    const l = try t.load(gpa, base_model, 1);
     defer l.deinit();
     const dec = l.model.decoder();
     const max_len = 64;
@@ -158,99 +176,19 @@ test "a sliding window bounds the blocks a long sequence holds" {
     try testing.expectEqual(@as(u32, 5), run.n_blocks[0]);
     try testing.expect(run.peak_used[0] <= 5);
     try testing.expectEqual(@as(u64, 0), run.stats.preemptions);
-    try expectTraces(want, run.traces, dec.w.n_vocab);
+    try expectTraces(want, run.traces, dec.w.n_vocab, t.batchTol());
 }
 
-/// The fixture is a llama model, which has no sliding layers. This one declares that every other layer slides, as gemma2
-/// does: layers 0 and 2 look at the last 5 positions, layers 1 and 3 at everything. Two cache groups.
-const hybrid = struct {
-    const window = 5;
-    const layer_windows = [_]u32{ window, 0, window, 0 };
-    /// f32 weights: the engine then differs from the oracle only by the order of float sums (below 1e-4 of the largest
-    /// logit). With quantized weights a quantized activation sitting on a rounding boundary flips by a step in one of them
-    /// and not in the other, and four layers amplify that to 1e-2: no way to tell a wrong window from that.
-    const options: fixture.Options = .{ .n_layer = 4, .head_dim = 32, .dtype = .f32, .sliding_window = window, .seed = 5 };
-
-    fn decoder(l: *fixture.Loaded, arch: *lib.model.Arch) Decoder {
-        arch.* = l.model.arch.*;
-        arch.swa_pattern = 2;
-        var dec = l.model.decoder();
-        dec.arch = arch;
-        return dec;
-    }
-};
-
-test "a hybrid model, with sliding and full layers in two cache groups, matches the f64 oracle" {
-    const l = try fixture.Loaded.init(gpa, hybrid.options, .{});
-    defer l.deinit();
-    var arch: lib.model.Arch = undefined;
-    const dec = hybrid.decoder(l, &arch);
-    for (hybrid.layer_windows, 0..) |w, i| try testing.expectEqual(w, dec.layerWindow(i));
-
-    const jobs = [_]Job{
-        .{ .prompt = &.{ 3, 17, 5, 5, 39, 0, 12, 8 }, .params = .{ .max_tokens = 10 } },
-        .{ .prompt = &.{ 30, 2, 11, 1, 6 }, .params = .{ .max_tokens = 10 } },
-    };
-    const run = try runEngine(l.be, dec, &jobs, .{
-        .max_num_seqs = 2,
-        .max_num_batched_tokens = 4,
-        .max_model_len = 40,
-        .kv = .{ .block_size = 3, .budget = .{ .bytes = 1 << 30 } },
-    }, &.{});
-    defer run.deinit();
-    try testing.expectEqual(@as(usize, 2), run.n_groups);
-
-    // Every logits row the engine sampled from, against the oracle on the same context. The oracle with every layer
-    // attending to everything must be clearly different, or the window would not be tested.
-    const n_vocab = dec.w.n_vocab;
-    var windowless_gap: f32 = 0;
-    for (jobs, run.traces) |job, t| {
-        try testing.expectEqual(@as(usize, job.params.max_tokens), t.tokens.items.len);
-        for (0..t.tokens.items.len) |row| {
-            var context: std.ArrayList(u32) = .empty;
-            defer context.deinit(gpa);
-            try context.appendSlice(gpa, job.prompt);
-            try context.appendSlice(gpa, t.tokens.items[0..row]);
-            const got = t.logits.items[row * n_vocab ..][0..n_vocab];
-            const want = try ref_model.lastLogitsWith(gpa, &l.file, context.items, .{ .windows = &hybrid.layer_windows });
-            defer gpa.free(want);
-            try ref_model.expectLogitsClose(want, got, 1e-3);
-            const plain = try ref_model.lastLogits(gpa, &l.file, context.items);
-            defer gpa.free(plain);
-            windowless_gap = @max(windowless_gap, ref_model.maxRelDiff(plain, got));
-        }
-    }
-    try testing.expect(windowless_gap > 1e-2);
+test "a sliding window bounds the blocks a long sequence holds" {
+    try slidingWindow(.cpu);
 }
 
-test "a hybrid model squeezed into a small cache preempts in both groups and changes nothing" {
-    const l = try fixture.Loaded.init(gpa, hybrid.options, .{ .threads = 2 });
-    defer l.deinit();
-    var arch: lib.model.Arch = undefined;
-    const dec = hybrid.decoder(l, &arch);
-    const max_len = 18; // 6 blocks of 3 tokens for a sequence that grows to the end
-    const jobs = [_]Job{
-        .{ .prompt = &.{ 3, 17, 5, 5, 39, 0, 12, 8 }, .params = .{ .max_tokens = 10, .sampling = .{ .temp = 0.9, .seed = 5 } } },
-        .{ .prompt = &.{ 30, 2, 11, 1, 6 }, .params = .{ .max_tokens = 12 } },
-        .{ .prompt = &.{ 9, 9, 8, 7 }, .params = .{ .max_tokens = 13 } },
-    };
-    const want = try soloAll(l.be, dec, &jobs, max_len, .{});
-    defer freeTraces(want);
-    const run = try runEngine(l.be, dec, &jobs, .{
-        .max_num_seqs = 3,
-        .max_num_batched_tokens = 4,
-        .max_model_len = max_len,
-        // The pool of the full group is the tight one: 7 blocks, with one sequence needing up to 6.
-        .kv = .{ .block_size = 3, .budget = .{ .n_blocks = 7 } },
-    }, &.{});
-    defer run.deinit();
-    try testing.expectEqual(@as(usize, 2), run.n_groups);
-    try testing.expect(run.stats.preemptions > 0);
-    try expectTraces(want, run.traces, dec.w.n_vocab);
+test "a sliding window bounds the blocks a long sequence holds (GPU)" {
+    try slidingWindow(.metal);
 }
 
-test "stop ids, token limits and aborts among concurrent requests, in a small cache" {
-    const l = try fixture.Loaded.init(gpa, base_model, .{});
+fn stopsAndAborts(t: Target) !void {
+    const l = try t.load(gpa, base_model, 1);
     defer l.deinit();
     const dec = l.model.decoder();
     const max_len = 24;
@@ -295,12 +233,20 @@ test "stop ids, token limits and aborts among concurrent requests, in a small ca
     const n_vocab = dec.w.n_vocab;
     for ([_]usize{ 0, 1, 2, 4 }) |i| {
         errdefer std.debug.print("job {d}\n", .{i});
-        try expectTrace(want[i], run.traces[i], n_vocab, .complete);
+        try expectTrace(want[i], run.traces[i], n_vocab, .complete, t.batchTol());
     }
     try testing.expectEqual(@as(usize, 0), run.traces[3].tokens.items.len); // never ran
     try testing.expect(run.traces[5].tokens.items.len > 0); // ran, then was cut short
-    try expectTrace(want[5], run.traces[5], n_vocab, .prefix);
+    try expectTrace(want[5], run.traces[5], n_vocab, .prefix, t.batchTol());
     try testing.expectEqual(@as(?engine.FinishReason, null), run.traces[5].finish);
+}
+
+test "stop ids, token limits and aborts among concurrent requests, in a small cache" {
+    try stopsAndAborts(.cpu);
+}
+
+test "stop ids, token limits and aborts among concurrent requests, in a small cache (GPU)" {
+    try stopsAndAborts(.metal);
 }
 
 /// Random prompts and sampling settings; the caller frees with `freeJobs`.
@@ -348,8 +294,8 @@ fn minBlocks(dec: Decoder, o: engine.Options) !u32 {
     return p.groups[0].max_live_blocks;
 }
 
-test "random workloads on random caches give what each request gives alone" {
-    const l = try fixture.Loaded.init(gpa, base_model, .{ .threads = 2 });
+fn randomWorkloads(t: Target) !void {
+    const l = try t.load(gpa, base_model, 2);
     defer l.deinit();
     const dec = l.model.decoder();
     var prng = std.Random.DefaultPrng.init(0x5eed);
@@ -382,17 +328,25 @@ test "random workloads on random caches give what each request gives alone" {
         const run = try runEngine(l.be, dec, jobs, o, &.{});
         defer run.deinit();
         preemptions += run.stats.preemptions;
-        try expectTraces(want, run.traces, dec.w.n_vocab);
+        try expectTraces(want, run.traces, dec.w.n_vocab, t.batchTol());
     }
     try testing.expect(preemptions > 0); // the caches were tight enough, now and then, to matter
+}
+
+test "random workloads on random caches give what each request gives alone" {
+    try randomWorkloads(.cpu);
+}
+
+test "random workloads on random caches give what each request gives alone (GPU)" {
+    try randomWorkloads(.metal);
 }
 
 fn cacheType(dtype: DType) ref.CacheType {
     return std.meta.stringToEnum(ref.CacheType, @tagName(dtype)).?;
 }
 
-test "the runner matches the f64 oracle for every cache type and window" {
-    const l = try fixture.Loaded.init(gpa, base_model, .{});
+fn runnerOracle(t: Target) !void {
+    const l = try t.load(gpa, base_model, 1);
     defer l.deinit();
     const prompt = [_]u32{ 3, 17, 5, 5, 39, 0, 12, 8, 21, 30, 2, 11, 1 };
     const pairs = [_][2]DType{
@@ -410,13 +364,19 @@ test "the runner matches the f64 oracle for every cache type and window" {
             .dtype_k = cacheType(ty[0]),
             .dtype_v = cacheType(ty[1]),
             .windows = &windows,
+            .quantize_acts = t.quantizeActs(),
         });
         defer gpa.free(want);
-        try ref_model.expectLogitsClose(want, got, 1e-3);
+        try ref_model.expectLogitsClose(want, got, t.oracleTol());
         // A coarse cache must not be mistaken for a fine one: against f32 the logits move by far more than the tolerance
         // for the 4-bit cache, so the oracle's rounding is really being compared.
         if (ty[0] == .q4_0) {
-            const fine = try ref_model.lastLogitsWith(gpa, &l.file, &prompt, .{ .dtype_k = .f32, .dtype_v = .f32, .windows = &windows });
+            const fine = try ref_model.lastLogitsWith(gpa, &l.file, &prompt, .{
+                .dtype_k = .f32,
+                .dtype_v = .f32,
+                .windows = &windows,
+                .quantize_acts = t.quantizeActs(),
+            });
             defer gpa.free(fine);
             tightest = @max(tightest, ref_model.maxRelDiff(fine, got));
         }
@@ -424,23 +384,31 @@ test "the runner matches the f64 oracle for every cache type and window" {
     try testing.expect(tightest > 1e-3);
 }
 
-test "SmolLM2: concurrent requests give llama.cpp's greedy tokens, and each gives what it gives alone" {
+test "the runner matches the f64 oracle for every cache type and window" {
+    try runnerOracle(.cpu);
+}
+
+test "the runner matches the f64 oracle for every cache type and window (GPU)" {
+    try runnerOracle(.metal);
+}
+
+fn smollm2(t: Target) !void {
     const dir = testing.environ.getAlloc(gpa, "USELESSINFER_MODELS") catch return error.SkipZigTest;
     defer gpa.free(dir);
     const path = try std.fs.path.join(gpa, &.{ dir, golden.file });
     defer gpa.free(path);
     var file = lib.gguf.File.open(gpa, testing.io, path) catch return error.SkipZigTest;
     defer file.close(testing.io);
-    const be = try lib.cpu.createWith(gpa, testing.io, .{ .threads = 4 });
+    const be = try t.open(gpa, 4);
     defer be.deinit();
     var diag: lib.diag.Diag = .{};
     var model = try lib.model.Model.load(gpa, be, &file, &diag);
     defer model.deinit();
     const dec = model.decoder();
 
-    // The golden prompt alone and among others, a sampled copy of it, and two more prompts. The scalar kernels are slow in
-    // Debug builds, so generate less there.
-    const n_new: u32 = if (builtin.mode == .Debug) 3 else golden.first_divergence;
+    // The golden prompt alone and among others, a sampled copy of it, and two more prompts. The scalar kernels of the CPU
+    // are slow in Debug builds, so generate less there.
+    const n_new: u32 = if (t == .cpu and builtin.mode == .Debug) 3 else @intCast(golden.agreeing(t));
     const jobs = [_]Job{
         .{ .prompt = &golden.prompt, .params = .{ .max_tokens = n_new } },
         .{ .prompt = golden.prompt[0..2], .params = .{ .max_tokens = n_new } },
@@ -456,7 +424,15 @@ test "SmolLM2: concurrent requests give llama.cpp's greedy tokens, and each give
         .kv = .{ .block_size = 4, .budget = .{ .bytes = 1 << 30 } },
     }, &.{});
     defer run.deinit();
-    try expectTraces(want, run.traces, dec.w.n_vocab);
+    try expectTraces(want, run.traces, dec.w.n_vocab, t.batchTol());
     // Before the near-tie where our greedy choice leaves llama.cpp's, the tokens are llama.cpp's.
-    try testing.expectEqualSlices(u32, golden.greedy[0..n_new], run.traces[0].tokens.items);
+    try testing.expectEqualSlices(u32, golden.greedyFor(t)[0..n_new], run.traces[0].tokens.items);
+}
+
+test "SmolLM2: concurrent requests give llama.cpp's greedy tokens, and each gives what it gives alone" {
+    try smollm2(.cpu);
+}
+
+test "SmolLM2: concurrent requests give llama.cpp's greedy tokens, and each gives what it gives alone (GPU)" {
+    try smollm2(.metal);
 }

@@ -17,8 +17,9 @@ pub const usage =
     \\  -n, --n-predict <n>      tokens to generate (default 128)
     \\  -c, --ctx-size <n>       longest sequence (default: prompt plus -n, within the model's context and at most 4096)
     \\  -b, --batch-size <n>     tokens computed per step, over all requests (default 512)
-    \\  -t, --threads <n>        threads (default: the performance cores of this machine)
-    \\      --simd <on|off>      vector kernels (default on)
+    \\      --backend <b>        cpu (default), metal (the GPU, with the CPU behind it) or auto (Metal when there is a GPU)
+    \\  -t, --threads <n>        threads of the CPU backend (default: the performance cores of this machine)
+    \\      --simd <on|off>      vector kernels of the CPU backend (default on)
     \\      --parallel <n>       run n requests with this prompt at once, with seeds seed, seed+1, ... (default 1)
     \\      --temp <t>           sampling temperature; 0 is greedy (default 0.8)
     \\      --top-k <k>          keep the k likeliest tokens; 0 disables (default 40)
@@ -46,6 +47,7 @@ const Options = struct {
     n_predict: u32 = 128,
     n_ctx: u32 = 0,
     batch: u32 = 512,
+    backend: lib.choose.Choice = .cpu,
     threads: u32 = 0,
     simd: bool = true,
     parallel: u32 = 1,
@@ -84,6 +86,8 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.n_ctx = a.int(u32, arg);
         } else if (args_util.is(arg, "-b", "--batch-size")) {
             o.batch = a.int(u32, arg);
+        } else if (args_util.is(arg, "", "--backend")) {
+            o.backend = a.backendChoice(arg);
         } else if (args_util.is(arg, "-t", "--threads")) {
             o.threads = a.int(u32, arg);
         } else if (args_util.is(arg, "", "--simd")) {
@@ -141,8 +145,10 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
 
     var file = lib.gguf.File.open(gpa, io, path) catch |err| fail("cannot read '{s}': {t}", .{ path, err });
     defer file.close(io);
-    const be = try lib.cpu.createWith(gpa, io, .{ .threads = o.threads, .simd = o.simd });
+    const chosen = args_util.openBackend(gpa, io, o.backend, .{ .threads = o.threads, .simd = o.simd });
+    const be = chosen.be;
     defer be.deinit();
+    if (chosen.kind == .metal) std.debug.print("backend: metal ({s}), the CPU runs what the GPU has no kernel for\n", .{chosen.device()});
     var diag: lib.diag.Diag = .{};
     var model = lib.model.Model.load(gpa, be, &file, &diag) catch |err|
         fail("cannot load '{s}': {t}: {s}", .{ path, err, diag.text() });

@@ -77,7 +77,7 @@ pub fn tinyLlama(gpa: Allocator, o: Options) ![]u8 {
     return w.finish();
 }
 
-/// A generated model loaded on a CPU backend, with everything it needs to stay alive in one place (for tests).
+/// A generated model loaded on a backend, with everything it needs to stay alive in one place (for tests).
 pub const Loaded = struct {
     gpa: Allocator,
     bytes: []u8,
@@ -85,16 +85,22 @@ pub const Loaded = struct {
     be: backend.Backend,
     model: @import("model.zig").Model,
 
+    /// On a CPU backend made from `cpu_opts`.
     pub fn init(gpa: Allocator, opts: Options, cpu_opts: cpu.Options) !*Loaded {
+        return initOn(gpa, opts, try cpu.createWith(gpa, std.testing.io, cpu_opts));
+    }
+
+    /// On `be`, which the result owns from here on: `deinit` releases it, and so does a failure of this function.
+    pub fn initOn(gpa: Allocator, opts: Options, be: backend.Backend) !*Loaded {
+        errdefer be.deinit();
         const l = try gpa.create(Loaded);
         errdefer gpa.destroy(l);
         l.gpa = gpa;
+        l.be = be;
         l.bytes = try tinyLlama(gpa, opts);
         errdefer gpa.free(l.bytes);
         l.file = try gguf.File.parse(gpa, l.bytes);
         errdefer l.file.close(std.testing.io);
-        l.be = try cpu.createWith(gpa, std.testing.io, cpu_opts);
-        errdefer l.be.deinit();
         var diag: Diag = .{};
         l.model = @TypeOf(l.model).load(gpa, l.be, &l.file, &diag) catch |err| {
             std.debug.print("load failed: {s}\n", .{diag.text()});

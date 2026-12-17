@@ -7,6 +7,7 @@ const testing = std.testing;
 const gpa = testing.allocator;
 const fixture = lib.model.fixture;
 const engine = lib.engine;
+const ref_model = @import("ref_model.zig");
 const DType = lib.dtype.DType;
 const Backend = lib.backend.Backend;
 const Decoder = lib.model.Decoder;
@@ -184,6 +185,20 @@ pub fn expectBitEqual(want: []const f32, got: []const f32, n_vocab: usize) !void
     }
 }
 
+/// `got` equals `want` (rows of `n_vocab` values): bit for bit when `tol` is 0, else every row within `tol` of its largest
+/// logit.
+pub fn expectLogits(want: []const f32, got: []const f32, n_vocab: usize, tol: f32) !void {
+    if (tol == 0) return expectBitEqual(want, got, n_vocab);
+    try testing.expectEqual(want.len, got.len);
+    for (0..want.len / n_vocab) |row| {
+        const diff = ref_model.maxRelDiff(want[row * n_vocab ..][0..n_vocab], got[row * n_vocab ..][0..n_vocab]);
+        if (!(diff <= tol)) {
+            std.debug.print("logits row {d} differs by {d} of the largest logit, at most {d} allowed\n", .{ row, diff, tol });
+            return error.TestExpectedApproxEqAbs;
+        }
+    }
+}
+
 pub const Compare = enum {
     /// Same tokens, same ending, same logits.
     complete,
@@ -191,7 +206,8 @@ pub const Compare = enum {
     prefix,
 };
 
-pub fn expectTrace(want: Trace, got: Trace, n_vocab: usize, how: Compare) !void {
+/// `got` is `want` (or its beginning, by `how`): the same tokens, and logits that agree to `tol` (see `expectLogits`).
+pub fn expectTrace(want: Trace, got: Trace, n_vocab: usize, how: Compare, tol: f32) !void {
     switch (how) {
         .complete => {
             try testing.expectEqualSlices(u32, want.tokens.items, got.tokens.items);
@@ -202,14 +218,14 @@ pub fn expectTrace(want: Trace, got: Trace, n_vocab: usize, how: Compare) !void 
             try testing.expectEqualSlices(u32, want.tokens.items[0..got.tokens.items.len], got.tokens.items);
         },
     }
-    try expectBitEqual(want.logits.items[0 .. got.tokens.items.len * n_vocab], got.logits.items, n_vocab);
+    try expectLogits(want.logits.items[0 .. got.tokens.items.len * n_vocab], got.logits.items, n_vocab, tol);
 }
 
-pub fn expectTraces(want: []const Trace, got: []const Trace, n_vocab: usize) !void {
+pub fn expectTraces(want: []const Trace, got: []const Trace, n_vocab: usize, tol: f32) !void {
     try testing.expectEqual(want.len, got.len);
     for (want, got, 0..) |w, g, i| {
         errdefer std.debug.print("job {d}\n", .{i});
-        try expectTrace(w, g, n_vocab, .complete);
+        try expectTrace(w, g, n_vocab, .complete, tol);
     }
 }
 

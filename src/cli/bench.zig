@@ -17,10 +17,11 @@ pub const usage =
     \\  -m, --model <path>        GGUF model (required)
     \\  -p, --n-prompt <n>        tokens in the prompt-processing test (default 512; 0 skips it)
     \\  -n, --n-gen <n>           tokens in the generation test (default 128; 0 skips it)
-    \\  -r, --repetitions <n>     repetitions of each test (default 3)
+    \\  -r, --repetitions <n>     repetitions of each test (default 3), after one that is not timed
     \\  -b, --batch-size <n>      prompt tokens evaluated per step (default 512)
-    \\  -t, --threads <n>         threads (default: the performance cores of this machine)
-    \\      --simd <on|off>       vector kernels (default on)
+    \\      --backend <b>         cpu (default), metal (the GPU, with the CPU behind it) or auto (Metal when there is a GPU)
+    \\  -t, --threads <n>         threads of the CPU backend (default: the performance cores of this machine)
+    \\      --simd <on|off>       vector kernels of the CPU backend (default on)
     \\      --parallel <n>        measure the engine with n requests at once (default: the single-stream runner)
     \\      --profile             print the time spent in each kind of op (of the last repetition)
     \\      --min-pp <t/s>        exit with status 1 when the prompt-processing mean is lower
@@ -36,6 +37,7 @@ const Options = struct {
     n_gen: u32 = 128,
     reps: u32 = 3,
     batch: u32 = 512,
+    backend: lib.choose.Choice = .cpu,
     threads: u32 = 0,
     simd: bool = true,
     /// 0: the single-stream runner; otherwise the engine with this many requests at once.
@@ -63,6 +65,8 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.reps = a.int(u32, arg);
         } else if (args_util.is(arg, "-b", "--batch-size")) {
             o.batch = a.int(u32, arg);
+        } else if (args_util.is(arg, "", "--backend")) {
+            o.backend = a.backendChoice(arg);
         } else if (args_util.is(arg, "-t", "--threads")) {
             o.threads = a.int(u32, arg);
         } else if (args_util.is(arg, "", "--simd")) {
@@ -112,7 +116,8 @@ fn seconds(d: std.Io.Duration) f64 {
 }
 
 /// The time of a test by kind of op, to stderr; `total` is the wall time of the test in seconds.
-fn printProfile(be: lib.backend.Backend, test_name: []const u8, total: f64) void {
+fn printProfile(be: lib.backend.Backend, gpu: ?lib.backend.Backend, test_name: []const u8, total: f64) void {
+    if (gpu) |g| if (lib.metal.stats(g)) |st| printGpuStats(st.*, test_name, total);
     const prof = lib.cpu.profile(be) orelse return;
     var in_ops: f64 = 0;
     for (prof.ns) |ns| in_ops += @as(f64, @floatFromInt(ns)) / 1e9;
@@ -127,12 +132,33 @@ fn printProfile(be: lib.backend.Backend, test_name: []const u8, total: f64) void
     std.debug.print("  {s:<10} {d:>8.1} ms {d:>5.1}%\n", .{ "(outside)", (total - in_ops) * 1e3, (total - in_ops) / total * 100 });
 }
 
+/// What the GPU backend spent on a test, per step (a step is a command buffer): the CPU encodes, the GPU runs, and the CPU
+/// waits for it, one after the other.
+fn printGpuStats(st: lib.metal.Stats, test_name: []const u8, total: f64) void {
+    if (st.submits == 0) return;
+    const steps: f64 = @floatFromInt(st.submits);
+    const ms = struct {
+        fn of(ns: u64, per: f64) f64 {
+            return @as(f64, @floatFromInt(ns)) / 1e6 / per;
+        }
+    }.of;
+    std.debug.print("gpu profile of {s}: {d} steps, {d:.0} dispatches and {d:.0} barriers per step, wall {d:.3} ms per step\n", .{
+        test_name, st.submits, @as(f64, @floatFromInt(st.dispatches)) / steps, @as(f64, @floatFromInt(st.barriers)) / steps, total * 1e3 / steps,
+    });
+    std.debug.print("  cpu encode {d:.3} ms, gpu run {d:.3} ms, cpu waiting {d:.3} ms (all per step); gpu run per dispatch {d:.2} us\n", .{
+        ms(st.encode_ns, steps),                                                                    ms(st.gpu_ns, steps), ms(st.wait_ns, steps),
+        @as(f64, @floatFromInt(st.gpu_ns)) / 1e3 / @as(f64, @floatFromInt(@max(st.dispatches, 1))),
+    });
+}
+
 const Test = enum { pp, tg };
 
 /// What runs the tests: the single-stream runner, or the engine with `parallel` requests.
 const Bench = struct {
     io: std.Io,
     be: lib.backend.Backend,
+    /// The GPU backend inside `be`, if any, whose own accounting `--profile` prints.
+    gpu: ?lib.backend.Backend = null,
     o: Options,
     /// Random token ids, as llama-bench uses; the cost of a step does not depend on which ones.
     ids: []const u32,
@@ -170,12 +196,18 @@ const Bench = struct {
     /// Repeat a test and give the throughput over the requests together.
     fn measure(b: *Bench, which: Test, rates: []f64) Stat {
         const n = if (which == .pp) b.o.n_prompt else b.o.n_gen;
+        // A run that is not timed: the first one pays for what happens once (compiling the GPU pipelines, faulting in the
+        // weights, starting the threads).
+        _ = b.once(which) catch |err| fail("evaluation failed: {t}", .{err});
         for (rates, 1..) |*rate, rep| {
             if (lib.cpu.profile(b.be)) |prof| prof.reset();
+            if (b.gpu) |g| if (lib.metal.stats(g)) |st| {
+                st.* = .{};
+            };
             const elapsed = b.once(which) catch |err| fail("evaluation failed: {t}", .{err});
             rate.* = @as(f64, @floatFromInt(n)) * @as(f64, @floatFromInt(b.streams())) / elapsed;
             std.debug.print("{t}{d} run {d}/{d}: {d:.2} t/s\n", .{ which, n, rep, b.o.reps, rate.* });
-            if (rep == b.o.reps) printProfile(b.be, @tagName(which), elapsed);
+            if (rep == b.o.reps and b.o.profile) printProfile(b.be, b.gpu, @tagName(which), elapsed);
         }
         return Stat.of(rates);
     }
@@ -192,7 +224,8 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
 
     var file = lib.gguf.File.open(gpa, io, path) catch |err| fail("cannot read '{s}': {t}", .{ path, err });
     defer file.close(io);
-    const be = try lib.cpu.createWith(gpa, io, .{ .threads = o.threads, .simd = o.simd, .profile = o.profile });
+    const chosen = args_util.openBackend(gpa, io, o.backend, .{ .threads = o.threads, .simd = o.simd, .profile = o.profile });
+    const be = chosen.be;
     defer be.deinit();
     const threads = lib.cpu.resolveThreads(o.threads);
     var diag: lib.diag.Diag = .{};
@@ -208,7 +241,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
     var prng = std.Random.DefaultPrng.init(0x5eed);
     for (ids) |*id| id.* = prng.random().uintLessThan(u32, model.nVocab());
 
-    var bench: Bench = .{ .io = io, .be = be, .o = o, .ids = ids };
+    var bench: Bench = .{ .io = io, .be = be, .gpu = chosen.gpu, .o = o, .ids = ids };
     defer if (bench.runner) |*r| r.deinit();
     defer if (bench.eng) |e| e.destroy();
     // The tests run from an empty cache, one after the other, so one context serves both.
@@ -253,7 +286,12 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
     const name = std.fs.path.basename(path);
     const simd_name = if (o.simd and lib.build_options.simd) "on" else "off";
     var label: [32]u8 = undefined;
-    try out.writeAll("| model | size | params | threads | simd | test | t/s |\n|---|---:|---:|---:|---|---|---:|\n");
+    var backend_name_buf: [160]u8 = undefined;
+    const backend_name = if (chosen.kind == .metal)
+        std.fmt.bufPrint(&backend_name_buf, "metal ({s})", .{chosen.device()}) catch "metal"
+    else
+        "cpu";
+    try out.writeAll("| model | size | params | backend | threads | simd | test | t/s |\n|---|---:|---:|---|---:|---|---|---:|\n");
     for ([_]struct { s: ?Stat, which: Test }{ .{ .s = pp, .which = .pp }, .{ .s = tg, .which = .tg } }) |row| {
         const s = row.s orelse continue;
         const n = if (row.which == .pp) o.n_prompt else o.n_gen;
@@ -261,8 +299,8 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
             std.fmt.bufPrint(&label, "{t}{d} x{d}", .{ row.which, n, o.parallel }) catch unreachable
         else
             std.fmt.bufPrint(&label, "{t}{d}", .{ row.which, n }) catch unreachable;
-        try out.print("| {s} | {d:.1} MiB | {d:.1} M | {d} | {s} | {s} | {d:.2} ± {d:.2} |\n", .{
-            name, mib, @as(f64, @floatFromInt(n_params)) / 1e6, threads, simd_name, text, s.mean, s.sd,
+        try out.print("| {s} | {d:.1} MiB | {d:.1} M | {s} | {d} | {s} | {s} | {d:.2} ± {d:.2} |\n", .{
+            name, mib, @as(f64, @floatFromInt(n_params)) / 1e6, backend_name, threads, simd_name, text, s.mean, s.sd,
         });
     }
     try out.flush();

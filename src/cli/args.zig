@@ -37,6 +37,12 @@ pub const Args = struct {
         fail("option {s}: '{s}' must be f32, f16, bf16, q8_0 or q4_0", .{ flag, s });
     }
 
+    /// The value of `--backend`.
+    pub fn backendChoice(a: *Args, flag: []const u8) lib.choose.Choice {
+        const s = a.value(flag);
+        return std.meta.stringToEnum(lib.choose.Choice, s) orelse fail("option {s}: '{s}' must be auto, cpu or metal", .{ flag, s });
+    }
+
     pub fn float(a: *Args, flag: []const u8) f32 {
         const s = a.value(flag);
         return std.fmt.parseFloat(f32, s) catch fail("option {s}: '{s}' is not a valid number", .{ flag, s });
@@ -97,6 +103,18 @@ pub const KvOptions = struct {
     }
 };
 
+/// Create the backend a command asked for with `--backend`, or exit with a message. The CPU options also configure the
+/// CPU that stands behind a device.
+pub fn openBackend(gpa: std.mem.Allocator, io: std.Io, choice: lib.choose.Choice, cpu_opts: lib.cpu.Options) lib.choose.Chosen {
+    return lib.choose.create(gpa, io, .{ .choice = choice, .cpu = cpu_opts }) catch |err| switch (err) {
+        error.MetalUnavailable => if (lib.metal.available)
+            fail("--backend metal: no Metal GPU is available on this machine", .{})
+        else
+            fail("--backend metal: this build has no Metal support (it needs macOS and -Dmetal)", .{}),
+        else => fail("cannot create the {t} backend: {t}", .{ choice, err }),
+    };
+}
+
 pub fn is(arg: []const u8, short: []const u8, long: []const u8) bool {
     return std.mem.eql(u8, arg, long) or (short.len > 0 and std.mem.eql(u8, arg, short));
 }
@@ -114,6 +132,13 @@ test "values are consumed in order" {
     try std.testing.expectEqual(@as(f32, 0.5), a.float("--temp"));
     try std.testing.expectEqualStrings("x", a.next().?);
     try std.testing.expect(a.next() == null);
+}
+
+test "the backend choice" {
+    var a: Args = .{ .items = &.{ "auto", "cpu", "metal" } };
+    try std.testing.expectEqual(lib.choose.Choice.auto, a.backendChoice("--backend"));
+    try std.testing.expectEqual(lib.choose.Choice.cpu, a.backendChoice("--backend"));
+    try std.testing.expectEqual(lib.choose.Choice.metal, a.backendChoice("--backend"));
 }
 
 test "on and off" {
