@@ -1,4 +1,5 @@
-//! A naive llama forward pass read straight from GGUF bytes: the oracle for the decoder and the
+//! A naive forward pass read straight from GGUF bytes (llama, and the architectures of the registry: rope style and qk-norm
+//! come from their declaration, the mixture-of-experts feed-forward block is done in f64): the oracle for the decoder and the
 //! runner. Values are stored as f32 between ops (like the engine) and accumulated in f64 inside
 //! them (`ref_ops`); K and V are rounded to f16, the type of the engine's default cache.
 //! Weights of the types that have an integer kernel see their input quantized, as in the engine (the numerical
@@ -50,6 +51,95 @@ fn key(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, fmt, args) catch unreachable;
 }
 
+/// `{arch}.{suffix}` lookups.
+const Keys = struct {
+    f: *const lib.gguf.File,
+    arch: []const u8,
+    buf: [96]u8 = undefined,
+
+    fn name(k: *Keys, comptime suffix: []const u8) []const u8 {
+        return std.fmt.bufPrint(&k.buf, "{s}." ++ suffix, .{k.arch}) catch unreachable;
+    }
+
+    fn int(k: *Keys, comptime suffix: []const u8) ?usize {
+        return k.f.getInt(usize, k.name(suffix));
+    }
+
+    fn float(k: *Keys, comptime suffix: []const u8) ?f32 {
+        return k.f.getFloat(k.name(suffix));
+    }
+};
+
+/// A gated feed-forward block `width` wide; its output replaces `out`.
+const Dense = struct {
+    gate: Weight,
+    up: Weight,
+    down: Weight,
+
+    fn run(d: Dense, gpa: Allocator, out: []f32, h: []const f32, width: usize, n_embd: usize, qa: bool) !void {
+        const gate = try gpa.alloc(f32, width);
+        defer gpa.free(gate);
+        const up = try gpa.alloc(f32, width);
+        defer gpa.free(up);
+        try matmul(gpa, gate, h, d.gate, n_embd, width, qa);
+        try matmul(gpa, up, h, d.up, n_embd, width, qa);
+        for (gate, up) |*g, u| g.* = @floatCast(ref.silu(g.*) * u);
+        try matmul(gpa, out, gate, d.down, width, n_embd, qa);
+    }
+};
+
+/// Expert `e` of the stacked tensor `w`, which holds `n_expert` matrices of `rows` rows of `n_in` values.
+fn expertOf(w: Weight, e: usize, rows: usize, n_in: usize) Weight {
+    return .{ .values = w.values[e * rows * n_in ..][0 .. rows * n_in], .dot_type = w.dot_type };
+}
+
+/// The mixture-of-experts feed-forward block for one token: `out = shared(h) + sum over the chosen experts of weight * expert(h)`.
+const Experts = struct {
+    router: Weight,
+    gate: Weight,
+    up: Weight,
+    down: Weight,
+    shared: ?Dense,
+    n_expert: usize,
+    k: usize,
+    n_ff_exp: usize,
+    n_ff_shexp: usize,
+    norm: bool,
+    scale: f32,
+
+    fn run(m: Experts, gpa: Allocator, out: []f32, h: []const f32, n_embd: usize, qa: bool) !void {
+        const scores = try gpa.alloc(f32, m.n_expert);
+        defer gpa.free(scores);
+        try matmul(gpa, scores, h, m.router, n_embd, m.n_expert, qa);
+        var ids: [32]i32 = undefined;
+        var weights: [32]f32 = undefined;
+        ref.moeRoute(ids[0..m.k], weights[0..m.k], scores, m.n_expert, m.k, 1, m.norm, m.scale);
+        const acc = try gpa.alloc(f64, n_embd);
+        defer gpa.free(acc);
+        @memset(acc, 0);
+        const gate = try gpa.alloc(f32, m.n_ff_exp);
+        defer gpa.free(gate);
+        const up = try gpa.alloc(f32, m.n_ff_exp);
+        defer gpa.free(up);
+        const one = try gpa.alloc(f32, n_embd);
+        defer gpa.free(one);
+        for (ids[0..m.k], weights[0..m.k]) |id, wt| {
+            const e: usize = @intCast(id);
+            try matmul(gpa, gate, h, expertOf(m.gate, e, m.n_ff_exp, n_embd), n_embd, m.n_ff_exp, qa);
+            try matmul(gpa, up, h, expertOf(m.up, e, m.n_ff_exp, n_embd), n_embd, m.n_ff_exp, qa);
+            for (gate, up) |*g, u| g.* = @floatCast(ref.silu(g.*) * u);
+            try matmul(gpa, one, gate, expertOf(m.down, e, n_embd, m.n_ff_exp), m.n_ff_exp, n_embd, qa);
+            for (acc, one) |*a, v| a.* += @as(f64, wt) * v;
+        }
+        if (m.shared) |sh| {
+            try sh.run(gpa, out, h, m.n_ff_shexp, n_embd, qa);
+            for (out, acc) |*o, a| o.* = @floatCast(o.* + a);
+        } else {
+            for (out, acc) |*o, a| o.* = @floatCast(a);
+        }
+    }
+};
+
 pub const Options = struct {
     /// What the KV cache holds: K and V are rounded to these types (the engine's default is f16).
     dtype_k: ref.CacheType = .f16,
@@ -73,19 +163,31 @@ pub fn lastLogitsWith(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u
     const arena = arena_state.allocator();
     var kb: [96]u8 = undefined;
 
-    const n_layer = f.getInt(usize, "llama.block_count").?;
-    const n_embd = f.getInt(usize, "llama.embedding_length").?;
-    const n_ff = f.getInt(usize, "llama.feed_forward_length").?;
-    const n_head = f.getInt(usize, "llama.attention.head_count").?;
-    const n_kv = f.getInt(usize, "llama.attention.head_count_kv") orelse n_head;
-    const hd = f.getInt(usize, "llama.attention.key_length") orelse n_embd / n_head;
-    const rope_dims = f.getInt(usize, "llama.rope.dimension_count") orelse hd;
-    const base: f64 = f.getFloat("llama.rope.freq_base") orelse 10000;
-    const eps = f.getFloat("llama.attention.layer_norm_rms_epsilon").?;
-    const linear = if (f.getString("llama.rope.scaling.type")) |t| std.mem.eql(u8, t, "linear") else false;
-    const rope_scale: f64 = if (linear) 1 / @as(f64, f.getFloat("llama.rope.scaling.factor").?) else 1;
+    var keys: Keys = .{ .f = f, .arch = f.getString("general.architecture").? };
+    const arch = lib.model.arch.find(keys.arch).?;
+    const n_layer = keys.int("block_count").?;
+    const n_embd = keys.int("embedding_length").?;
+    const n_ff = keys.int("feed_forward_length").?;
+    const n_head = keys.int("attention.head_count").?;
+    const n_kv = keys.int("attention.head_count_kv") orelse n_head;
+    const hd = keys.int("attention.key_length") orelse n_embd / n_head;
+    const rope_dims = keys.int("rope.dimension_count") orelse hd;
+    const base: f64 = keys.float("rope.freq_base") orelse 10000;
+    const eps = keys.float("attention.layer_norm_rms_epsilon").?;
+    const linear = if (f.getString(keys.name("rope.scaling.type"))) |t| std.mem.eql(u8, t, "linear") else false;
+    const rope_scale: f64 = if (linear) 1 / @as(f64, keys.float("rope.scaling.factor").?) else 1;
+    const neox = arch.rope == .neox;
     const q_dim = n_head * hd;
     const kv_dim = n_kv * hd;
+    // The mixture-of-experts keys; a dense file has none of them.
+    const n_expert = keys.int("expert_count") orelse 0;
+    const n_used = keys.int("expert_used_count") orelse 0;
+    const n_ff_exp = keys.int("expert_feed_forward_length") orelse n_ff;
+    const n_shared = keys.int("expert_shared_count") orelse 0;
+    const n_ff_shexp = keys.int("expert_shared_feed_forward_length") orelse n_ff_exp * n_shared;
+    const n_leading = keys.int("leading_dense_block_count") orelse 0;
+    const norm_topk = f.getBool(keys.name("expert_weights_norm")) orelse if (arch.moe) |m| m.norm_topk else false;
+    const topk_scale: f32 = keys.float("expert_weights_scale") orelse 1;
     const embd_w = try loadWeight(arena, f, "token_embd.weight");
     const embd = embd_w.values;
     const n_vocab = embd.len / n_embd;
@@ -101,8 +203,6 @@ pub fn lastLogitsWith(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u
     const q = try arena.alloc(f32, q_dim);
     const attn = try arena.alloc(f32, q_dim);
     const proj = try arena.alloc(f32, n_embd);
-    const gate = try arena.alloc(f32, n_ff);
-    const up = try arena.alloc(f32, n_ff);
 
     for (0..n_layer) |l| {
         const attn_norm = try load(arena, f, key(&kb, "blk.{d}.attn_norm.weight", .{l}));
@@ -110,19 +210,58 @@ pub fn lastLogitsWith(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u
         const wk = try loadWeight(arena, f, key(&kb, "blk.{d}.attn_k.weight", .{l}));
         const wv = try loadWeight(arena, f, key(&kb, "blk.{d}.attn_v.weight", .{l}));
         const wo = try loadWeight(arena, f, key(&kb, "blk.{d}.attn_output.weight", .{l}));
+        const q_norm = if (arch.qk_norm == .none) null else try load(arena, f, key(&kb, "blk.{d}.attn_q_norm.weight", .{l}));
+        const k_norm = if (arch.qk_norm == .none) null else try load(arena, f, key(&kb, "blk.{d}.attn_k_norm.weight", .{l}));
         const ffn_norm = try load(arena, f, key(&kb, "blk.{d}.ffn_norm.weight", .{l}));
-        const wg = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_gate.weight", .{l}));
-        const wu = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_up.weight", .{l}));
-        const wd = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_down.weight", .{l}));
+        const is_moe = n_expert > 0 and l >= n_leading;
+        var dense: Dense = undefined;
+        var experts: Experts = undefined;
+        if (is_moe) {
+            experts = .{
+                .router = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_gate_inp.weight", .{l})),
+                .gate = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_gate_exps.weight", .{l})),
+                .up = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_up_exps.weight", .{l})),
+                .down = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_down_exps.weight", .{l})),
+                .shared = if (n_shared == 0) null else .{
+                    .gate = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_gate_shexp.weight", .{l})),
+                    .up = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_up_shexp.weight", .{l})),
+                    .down = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_down_shexp.weight", .{l})),
+                },
+                .n_expert = n_expert,
+                .k = n_used,
+                .n_ff_exp = n_ff_exp,
+                .n_ff_shexp = n_ff_shexp,
+                .norm = norm_topk,
+                .scale = topk_scale,
+            };
+        } else {
+            dense = .{
+                .gate = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_gate.weight", .{l})),
+                .up = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_up.weight", .{l})),
+                .down = try loadWeight(arena, f, key(&kb, "blk.{d}.ffn_down.weight", .{l})),
+            };
+        }
         for (0..tokens.len) |pos| {
             const x = xs[pos * n_embd ..][0..n_embd];
             const position: f64 = @floatFromInt(pos);
             ref.rmsnorm(h, x, attn_norm, n_embd, 1, eps);
             try matmul(arena, q, h, wq, n_embd, q_dim, opts.quantize_acts);
-            try matmul(arena, ck[pos * kv_dim ..][0..kv_dim], h, wk, n_embd, kv_dim, opts.quantize_acts);
+            const k_row = ck[pos * kv_dim ..][0..kv_dim];
+            try matmul(arena, k_row, h, wk, n_embd, kv_dim, opts.quantize_acts);
             try matmul(arena, cv[pos * kv_dim ..][0..kv_dim], h, wv, n_embd, kv_dim, opts.quantize_acts);
-            for (0..n_head) |hh| ref.rope(q[hh * hd ..][0..hd], position, rope_dims, false, base, rope_scale, null);
-            for (0..n_kv) |hh| ref.rope(ck[pos * kv_dim + hh * hd ..][0..hd], position, rope_dims, false, base, rope_scale, null);
+            switch (arch.qk_norm) {
+                .none => {},
+                .full_width => {
+                    ref.rmsnorm(q, q, q_norm.?, q_dim, 1, eps);
+                    ref.rmsnorm(k_row, k_row, k_norm.?, kv_dim, 1, eps);
+                },
+                .per_head => {
+                    ref.rmsnorm(q, q, q_norm.?, hd, n_head, eps);
+                    ref.rmsnorm(k_row, k_row, k_norm.?, hd, n_kv, eps);
+                },
+            }
+            for (0..n_head) |hh| ref.rope(q[hh * hd ..][0..hd], position, rope_dims, neox, base, rope_scale, null);
+            for (0..n_kv) |hh| ref.rope(ck[pos * kv_dim + hh * hd ..][0..hd], position, rope_dims, neox, base, rope_scale, null);
             // The engine's cache holds K and V in its element type (f16 by default): the oracle sees what the cache
             // holds. (Left unrounded, the difference would be amplified by the rounding of the quantized activations
             // further on.)
@@ -140,10 +279,11 @@ pub fn lastLogitsWith(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u
             for (x, proj) |*a, b| a.* += b;
 
             ref.rmsnorm(h, x, ffn_norm, n_embd, 1, eps);
-            try matmul(arena, gate, h, wg, n_embd, n_ff, opts.quantize_acts);
-            try matmul(arena, up, h, wu, n_embd, n_ff, opts.quantize_acts);
-            for (gate, up) |*g, u| g.* = @floatCast(ref.silu(g.*) * u);
-            try matmul(arena, proj, gate, wd, n_ff, n_embd, opts.quantize_acts);
+            if (is_moe) {
+                try experts.run(arena, proj, h, n_embd, opts.quantize_acts);
+            } else {
+                try dense.run(arena, proj, h, n_ff, n_embd, opts.quantize_acts);
+            }
             for (x, proj) |*a, b| a.* += b;
         }
     }

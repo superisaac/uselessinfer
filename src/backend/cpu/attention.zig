@@ -251,12 +251,12 @@ fn itemScalar(j: *const Job, qv: [*]const f32, kvh: usize, s: Span, dst: [*]f32)
         var score = j.dot_k(j.k_data + kvh * j.k_head + slot * j.k_slot, qv, j.dk) * j.scale;
         if (j.softcap > 0) score = j.softcap * std.math.tanh(score / j.softcap);
         if (score > m) {
-            const correction = @exp(m - score);
+            const correction = simd.expf(m - score);
             for (acc[0..j.dv]) |*a| a.* *= correction;
             l *= correction;
             m = score;
         }
-        const weight = @exp(score - m);
+        const weight = simd.expf(score - m);
         l += weight;
         j.dequant_v(j.v_data + kvh * j.v_head + slot * j.v_slot, &vtmp, j.dv);
         for (0..j.dv) |d| acc[d] += weight * vtmp[d];
@@ -286,7 +286,7 @@ fn itemVector(comptime K: type, comptime V: type, j: *const Job, qv: [*]const f3
             tile_max = @max(tile_max, score);
         }
         if (tile_max > m) {
-            const correction = @exp(m - tile_max);
+            const correction = simd.expf(m - tile_max);
             scaleInto(acc[0..j.dv], acc[0..j.dv], correction);
             l *= correction;
             m = tile_max;

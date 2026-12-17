@@ -44,6 +44,103 @@ inline void load_x8(device const float *row, uint e0, uint n_in, thread float4 &
     }
 }
 
+// mv_run for Q4_0 rows, which are decoded in a way that costs far fewer instructions than the 8-element decoder of the other
+// types. A lane takes half of a block (8 of its 16 quant bytes: 8 low-nibble and 8 high-nibble elements), 16 blocks to a step
+// of the simdgroup, and sums x * (nibble) over them without shifting the nibbles down: a mask leaves 1, 256, 16 or 4096
+// times the nibble in place, and the activation is divided by that power of two first (exact), so each product is the same
+// number. The scale is applied once per block, and the -8 offset of the quants is taken off with the sum of the activations:
+// block sum = d * (sum x * q - 8 * sum x). Needs n_in to be a multiple of 32 (it is, for a Q4_0 row) and NT <= 4.
+inline void mv_q4_0(device const uchar *w, device const uchar *x, device uchar *out, uint n_in, uint n_out, uint w_nb1,
+        uint x_nb1, uint out_nb1, uint row0, uint lane) {
+    const uint nb = n_in >> 5;
+    const uint ix = lane >> 1;
+    const uint hf = (lane & 1) * 8;
+    float acc[4][4];
+    for (int r = 0; r < NR; r++) {
+        for (int t = 0; t < NT; t++) acc[r][t] = 0.0f;
+    }
+    device const uchar *wrow[4];
+    for (int r = 0; r < NR; r++) wrow[r] = w + ulong(min(row0 + uint(r), n_out - 1)) * w_nb1;
+
+    for (uint ib = ix; ib < nb; ib += 16) {
+        // This lane's 16 activations of every token: elements hf .. hf + 7 and 16 + hf .. 16 + hf + 7 of the block, split into
+        // the even and the odd ones (a 16-bit load of the quants holds an even and an odd byte), pre-divided.
+        float4 xe[4], xo[4], he[4], ho[4];
+        float sumx[4];
+        for (int t = 0; t < NT; t++) {
+            device const float *xp = (device const float *)(x + ulong(t) * x_nb1) + ib * 32 + hf;
+            const float4 l0 = float4(*(device const packed_float4 *)(xp));
+            const float4 l1 = float4(*(device const packed_float4 *)(xp + 4));
+            const float4 h0 = float4(*(device const packed_float4 *)(xp + 16));
+            const float4 h1 = float4(*(device const packed_float4 *)(xp + 20));
+            sumx[t] = ((l0.x + l0.y) + (l0.z + l0.w)) + ((l1.x + l1.y) + (l1.z + l1.w)) + ((h0.x + h0.y) + (h0.z + h0.w)) + ((h1.x + h1.y) + (h1.z + h1.w));
+            xe[t] = float4(l0.x, l0.z, l1.x, l1.z);
+            xo[t] = float4(l0.y, l0.w, l1.y, l1.w) * (1.0f / 256.0f);
+            he[t] = float4(h0.x, h0.z, h1.x, h1.z) * (1.0f / 16.0f);
+            ho[t] = float4(h0.y, h0.w, h1.y, h1.w) * (1.0f / 4096.0f);
+        }
+        for (int r = 0; r < NR; r++) {
+            device const uchar *blk = wrow[r] + ulong(ib) * 18;
+            const float d = load_half(blk);
+            device const ushort *qs = (device const ushort *)(blk + 2 + hf);
+            const uint4 u = uint4(qs[0], qs[1], qs[2], qs[3]);
+            const float4 qa = float4(u & 0x000Fu);
+            const float4 qb = float4(u & 0x0F00u);
+            const float4 qc = float4(u & 0x00F0u);
+            const float4 qd = float4(u & 0xF000u);
+            for (int t = 0; t < NT; t++) {
+                const float sq = dot(qa, xe[t]) + dot(qb, xo[t]) + dot(qc, he[t]) + dot(qd, ho[t]);
+                acc[r][t] += d * (sq - 8.0f * sumx[t]);
+            }
+        }
+    }
+
+    for (int r = 0; r < NR; r++) {
+        for (int t = 0; t < NT; t++) {
+            const float sum = simd_sum(acc[r][t]);
+            if (lane == 0 && row0 + uint(r) < n_out) ((device float *)(out + ulong(t) * out_nb1))[row0 + r] = sum;
+        }
+    }
+}
+
+// The body of mul_mv for the NR rows from `row0` of the matrix `w` (rows `w_nb1` bytes apart, `n_out` of them) against the NT
+// tokens at `x` (rows `x_nb1` bytes apart): `out` is the first token's row of results, the others `out_nb1` bytes on.
+// (mul_mv_id runs it on the expert a pair chose.)
+inline void mv_run(device const uchar *w, device const uchar *x, device uchar *out, uint n_in, uint n_out, uint w_nb1,
+        uint x_nb1, uint out_nb1, uint row0, uint lane) {
+    if (DTYPE == DT_Q4_0 && NT <= 4) {
+        mv_q4_0(w, x, out, n_in, n_out, w_nb1, x_nb1, out_nb1, row0, lane);
+        return;
+    }
+    float acc[4][8];
+    for (int r = 0; r < NR; r++) {
+        for (int t = 0; t < NT; t++) acc[r][t] = 0.0f;
+    }
+    device const uchar *wrow[4];
+    for (int r = 0; r < NR; r++) wrow[r] = w + ulong(min(row0 + uint(r), n_out - 1)) * w_nb1;
+
+    for (uint base = 0; base < n_in; base += 256) {
+        const uint e0 = base + lane * 8;
+        if (e0 >= n_in) break;
+        // x of every token for this lane's 8 elements.
+        float4 xlo[8];
+        float4 xhi[8];
+        for (int t = 0; t < NT; t++) load_x8((device const float *)(x + ulong(t) * x_nb1), e0, n_in, xlo[t], xhi[t]);
+        for (int r = 0; r < NR; r++) {
+            float4 lo, hi;
+            load_w8_tail(wrow[r], e0, n_in, lo, hi);
+            for (int t = 0; t < NT; t++) acc[r][t] += dot(lo, xlo[t]) + dot(hi, xhi[t]);
+        }
+    }
+
+    for (int r = 0; r < NR; r++) {
+        for (int t = 0; t < NT; t++) {
+            const float sum = simd_sum(acc[r][t]);
+            if (lane == 0 && row0 + uint(r) < n_out) ((device float *)(out + ulong(t) * out_nb1))[row0 + r] = sum;
+        }
+    }
+}
+
 kernel void mul_mv(
         device const uchar *w [[buffer(0)]],
         device const uchar *x [[buffer(1)]],
@@ -54,34 +151,7 @@ kernel void mul_mv(
         uint sg [[simdgroup_index_in_threadgroup]]) {
     const uint row0 = (tg * NSG + sg) * NR;
     if (row0 >= p.n_out) return;
-
-    float acc[4][8];
-    for (int r = 0; r < NR; r++) {
-        for (int t = 0; t < NT; t++) acc[r][t] = 0.0f;
-    }
-    device const uchar *wrow[4];
-    for (int r = 0; r < NR; r++) wrow[r] = w + ulong(min(row0 + uint(r), p.n_out - 1)) * p.w_nb1;
-
-    for (uint base = 0; base < p.n_in; base += 256) {
-        const uint e0 = base + lane * 8;
-        if (e0 >= p.n_in) break;
-        // x of every token for this lane's 8 elements.
-        float4 xlo[8];
-        float4 xhi[8];
-        for (int t = 0; t < NT; t++) load_x8((device const float *)(x + ulong(t) * p.x_nb1), e0, p.n_in, xlo[t], xhi[t]);
-        for (int r = 0; r < NR; r++) {
-            float4 lo, hi;
-            load_w8_tail(wrow[r], e0, p.n_in, lo, hi);
-            for (int t = 0; t < NT; t++) acc[r][t] += dot(lo, xlo[t]) + dot(hi, xhi[t]);
-        }
-    }
-
-    for (int r = 0; r < NR; r++) {
-        for (int t = 0; t < NT; t++) {
-            const float sum = simd_sum(acc[r][t]);
-            if (lane == 0 && row0 + uint(r) < p.n_out) ((device float *)(out + ulong(t) * p.out_nb1))[row0 + r] = sum;
-        }
-    }
+    mv_run(w, x, out, p.n_in, p.n_out, p.w_nb1, p.x_nb1, p.out_nb1, row0, lane);
 }
 
 // A threadgroup computes a MM_BM x MM_BN tile of out (weight rows x tokens) with 4 simdgroups, each owning 32 rows x 16

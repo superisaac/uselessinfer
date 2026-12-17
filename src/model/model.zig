@@ -18,6 +18,15 @@ pub const Weights = weights.Weights;
 
 pub const Error = error{UnsupportedArch} || hparams.Error || weights.Error;
 
+/// The file's experts against what its architecture declares: experts under an architecture that has none are refused, and
+/// so is a file without experts under one that is made of them.
+fn checkExperts(a: *const Arch, hp: HParams, diag: *Diag) Error!void {
+    if (hp.n_expert > 0 and a.moe == null)
+        return diag.fail(error.UnsupportedArch, "architecture '{s}' has no expert layers, but the file has {s}.expert_count = {d}", .{ a.name, a.name, hp.n_expert });
+    if (hp.n_expert == 0) if (a.moe) |m| if (m.required)
+        return diag.fail(error.MissingKey, "GGUF key '{s}.expert_count' is missing (or zero)", .{a.name});
+}
+
 pub const Model = struct {
     hp: HParams,
     arch: *const Arch,
@@ -30,7 +39,8 @@ pub const Model = struct {
         const a = arch.find(name) orelse
             return diag.fail(error.UnsupportedArch, "architecture '{s}' is not supported", .{name});
         const hp = try HParams.fromGguf(f, name, diag);
-        return .{ .hp = hp, .arch = a, .weights = try Weights.load(gpa, be, f, hp, diag) };
+        try checkExperts(a, hp, diag);
+        return .{ .hp = hp, .arch = a, .weights = try Weights.load(gpa, be, f, hp, a, diag) };
     }
 
     pub fn deinit(m: *Model) void {
@@ -99,4 +109,35 @@ test "corrupted headers load cleanly or fail with an error, never crash or leak"
     }
     // Many corruptions hit names, values or padding that do not matter.
     try std.testing.expect(loaded > 100);
+}
+
+test "experts need an architecture that declares them, and such an architecture needs experts" {
+    const gpa = std.testing.allocator;
+    var diag: Diag = .{};
+    const be = try @import("../backend/cpu/cpu.zig").create(gpa);
+    defer be.deinit();
+
+    // A llama file with experts is a Mixtral and loads; an OLMoE file without any is refused, naming the key.
+    const mixtral = try fixture.tinyLlama(gpa, .{ .dtype = .q8_0, .n_expert = 4, .n_expert_used = 2 });
+    defer gpa.free(mixtral);
+    var f = try gguf.File.parse(gpa, mixtral);
+    defer f.close(std.testing.io);
+    var m = try Model.load(gpa, be, &f, &diag);
+    defer m.deinit();
+    try std.testing.expectEqual(@as(u32, 4), m.hp.n_expert);
+    try std.testing.expect(m.decoder().w.layers[0].ffn == .moe);
+
+    const dense_olmoe = try fixture.tinyLlama(gpa, .{ .arch = "olmoe", .dtype = .q8_0 });
+    defer gpa.free(dense_olmoe);
+    var g = try gguf.File.parse(gpa, dense_olmoe);
+    defer g.close(std.testing.io);
+    try std.testing.expectError(error.MissingKey, Model.load(gpa, be, &g, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "olmoe.expert_count") != null);
+
+    // No architecture of the registry is without experts, so the refusal is checked against one that is.
+    const plain: Arch = .{ .name = "plain", .rope = .norm };
+    try checkExperts(&plain, try HParams.fromGguf(&g, "olmoe", &diag), &diag);
+    try std.testing.expectError(error.UnsupportedArch, checkExperts(&plain, m.hp, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "plain") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "expert_count = 4") != null);
 }

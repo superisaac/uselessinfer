@@ -168,6 +168,76 @@ pub fn attention(gpa: std.mem.Allocator, out: []f32, q: []const f32, k: []const 
     }
 }
 
+/// The experts of every token: `p = softmax(logits)` in f64, the `k` largest (best first, a tie goes to the lower index),
+/// their weights `p`, divided by their sum (at least 6.1e-5) when `norm`, times `scale`. logits: `[n_tok][n_expert]`.
+pub fn moeRoute(ids: []i32, weights: []f32, logits: []const f32, n_expert: usize, k: usize, n_tok: usize, norm: bool, scale: f32) void {
+    for (0..n_tok) |t| {
+        var p: [512]f64 = undefined;
+        var max: f64 = -std.math.inf(f64);
+        for (logits[t * n_expert ..][0..n_expert]) |v| max = @max(max, v);
+        var sum: f64 = 0;
+        for (0..n_expert) |i| {
+            p[i] = @exp(@as(f64, logits[t * n_expert + i]) - max);
+            sum += p[i];
+        }
+        for (p[0..n_expert]) |*v| v.* /= sum;
+        var picked: [32]f64 = undefined;
+        for (0..k) |s| {
+            var best: usize = 0;
+            for (0..n_expert) |i| {
+                if (p[i] > p[best]) best = i;
+            }
+            ids[t * k + s] = @intCast(best);
+            picked[s] = p[best];
+            p[best] = -1;
+        }
+        var total: f64 = 0;
+        for (picked[0..k]) |v| total += v;
+        for (0..k) |s| {
+            var v = picked[s];
+            if (norm) v /= @max(total, 6.103515625e-5);
+            weights[t * k + s] = @floatCast(v * scale);
+        }
+    }
+}
+
+/// `out[t] = sum_s weights[t][s] * y[t][s]` (+ `shared[t]`), in the order and with the roundings the op specifies: every
+/// product is rounded to f32 first and the terms are added in slot order. y: `[n_tok][k][n]`.
+pub fn moeCombine(out: []f32, y: []const f32, weights: []const f32, shared: ?[]const f32, n: usize, k: usize, n_tok: usize) void {
+    for (0..n_tok) |t| for (0..n) |i| {
+        var acc: f32 = y[(t * k) * n + i] * weights[t * k];
+        for (1..k) |s| acc += y[(t * k + s) * n + i] * weights[t * k + s];
+        if (shared) |sh| acc += sh[t * n + i];
+        out[t * n + i] = acc;
+    };
+}
+
+test "route oracle on a hand-checked token" {
+    // exp(0), exp(ln 2), exp(ln 3), exp(ln 4) / 10 = 0.1, 0.2, 0.3, 0.4.
+    const logits = [_]f32{ 0, @log(2.0), @log(3.0), @log(4.0) };
+    var ids: [2]i32 = undefined;
+    var w: [2]f32 = undefined;
+    moeRoute(&ids, &w, &logits, 4, 2, 1, false, 1);
+    try std.testing.expectEqualSlices(i32, &.{ 3, 2 }, &ids);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), w[0], 1e-7);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.3), w[1], 1e-7);
+    moeRoute(&ids, &w, &logits, 4, 2, 1, true, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 2 * 4.0 / 7.0), w[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 2 * 3.0 / 7.0), w[1], 1e-6);
+}
+
+test "combine oracle adds in slot order" {
+    // 2^24 + 1 is not representable: the order of the additions changes the result.
+    const y = [_]f32{ 16777216, 1, 1 };
+    const w = [_]f32{ 1, 1, 1 };
+    var out: [1]f32 = undefined;
+    moeCombine(&out, &y, &w, null, 1, 3, 1);
+    try std.testing.expectEqual(@as(f32, 16777216), out[0]); // (2^24 + 1) + 1, each step rounding back to 2^24
+    const shared = [_]f32{2};
+    moeCombine(&out, &y, &w, &shared, 1, 3, 1);
+    try std.testing.expectEqual(@as(f32, 16777218), out[0]);
+}
+
 test "q4_0 round trip oracle on a hand-checked block" {
     var x: [32]f32 = @splat(0);
     // The largest magnitude is -4, so d = 0.5; x / d + 8.5 = 8.5 + 2 * x truncates to the quant.

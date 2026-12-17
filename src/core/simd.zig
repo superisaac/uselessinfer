@@ -109,7 +109,29 @@ pub inline fn expV(comptime n: comptime_int, x: @Vector(n, f32)) @Vector(n, f32)
     return @select(f32, x != x, x, result);
 }
 
+/// exp(x) of one value: the same arithmetic as `expV` on a one-lane vector, so the scalar kernels and the vector kernels
+/// give the same bits, and every build (an executable, a test, another libc) gives the same bits as well. `@exp` calls
+/// the libm of the build, and the libraries disagree in the last bit on some inputs.
+pub fn expf(x: f32) f32 {
+    return expV(1, @Vector(1, f32){x})[0];
+}
+
 const testing = std.testing;
+
+test "expf is expV's single-lane result, over the whole range" {
+    var worst: f64 = 0;
+    var x: f32 = -100;
+    while (x <= 100) : (x += 0.0137) {
+        const got = expf(x);
+        try testing.expectEqual(expV(1, @Vector(1, f32){x})[0], got);
+        if (x > -87.3 and x < 88.7) worst = @max(worst, @abs(got - @exp(@as(f64, x))) / @exp(@as(f64, x)));
+    }
+    try testing.expect(worst < 3e-7);
+    try testing.expectEqual(@as(f32, 1), expf(0));
+    try testing.expectEqual(@as(f32, 0), expf(-std.math.inf(f32)));
+    try testing.expect(std.math.isPositiveInf(expf(std.math.inf(f32))));
+    try testing.expect(std.math.isNan(expf(std.math.nan(f32))));
+}
 
 test "sdot matches its definition" {
     var prng = std.Random.DefaultPrng.init(7);

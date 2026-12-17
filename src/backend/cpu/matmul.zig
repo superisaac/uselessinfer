@@ -108,7 +108,7 @@ const QuantJob = struct {
 
 /// Weight rows per chunk: about `chunks_per_thread` chunks per thread, in multiples of four rows (the tile of the
 /// four-row kernel), at least four rows and at most what fits in `chunk_bytes`.
-fn rowsPerChunk(n_out: usize, row_bytes: usize, threads: usize) usize {
+pub fn rowsPerChunk(n_out: usize, row_bytes: usize, threads: usize) usize {
     const want = (common.ceilDiv(n_out, chunks_per_thread * threads) + 3) / 4 * 4;
     const cap = @max(4, chunk_bytes / @max(row_bytes, 1) / 4 * 4);
     return @min(@max(want, 4), cap);
@@ -127,13 +127,17 @@ fn validate(x: Tensor, w: Tensor, out: Tensor) common.Error!Shape {
 }
 
 fn quantizeAct(cx: *Context, x: Tensor, n_tok: usize, act_type: @import("../../core/dtype.zig").DType) common.Error![]align(common.Context.scratch_alignment) u8 {
-    const encode = quant.get(act_type).quantizeAct.?.pick(cx.simd);
-    const row_bytes = act_type.rowBytes(x.ne[0]);
-    const act = try cx.scratchBytes(n_tok * row_bytes);
-    const per_chunk = common.ceilDiv(n_tok, 4 * cx.nThreads());
-    const qj: QuantJob = .{ .x = x, .dst = act.ptr, .row_bytes = row_bytes, .n_tok = n_tok, .per_chunk = per_chunk, .encode = encode };
-    cx.parallelFor(common.ceilDiv(n_tok, per_chunk), qj, QuantJob.run);
+    const act = try cx.scratchBytes(n_tok * act_type.rowBytes(x.ne[0]));
+    quantizeInto(cx, x, n_tok, act_type, act.ptr);
     return act;
+}
+
+/// Quantize the first `n_tok` rows of `x` (f32, `x.nb[1]` apart) to `act_type`, into `dst` (rows of `act_type.rowBytes`).
+pub fn quantizeInto(cx: *const Context, x: Tensor, n_tok: usize, act_type: @import("../../core/dtype.zig").DType, dst: [*]u8) void {
+    const encode = quant.get(act_type).quantizeAct.?.pick(cx.simd);
+    const per_chunk = common.ceilDiv(n_tok, 4 * cx.nThreads());
+    const qj: QuantJob = .{ .x = x, .dst = dst, .row_bytes = act_type.rowBytes(x.ne[0]), .n_tok = n_tok, .per_chunk = per_chunk, .encode = encode };
+    cx.parallelFor(common.ceilDiv(n_tok, per_chunk), qj, QuantJob.run);
 }
 
 pub fn run(cx: *Context, o: Mat) common.Error!void {

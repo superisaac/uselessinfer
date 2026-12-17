@@ -49,12 +49,15 @@ const ActJob = struct {
 /// `out = act(gate) * up` with vectors. Both functions are the logistic function times `gate` (silu(g) = g / (1 + e^-g),
 /// and the tanh form of gelu equals g / (1 + e^-2u) with u = sqrt(2/pi) (g + 0.044715 g^3)), so one vector `exp` serves
 /// both. The tail is padded to a whole vector, so every element goes through the same arithmetic wherever it sits.
+const gelu_scale: f32 = 2 * 0.7978845608028654; // 2 * sqrt(2 / pi)
+const gelu_cubic: f32 = 0.044715;
+
 fn actMulVector(act: backend.Act, out: []f32, gate: []const f32, up: []const f32) void {
     const L = simd.f32_lanes;
     const V = @Vector(L, f32);
     const one: V = @splat(1);
-    const two_sqrt_2_over_pi: V = @splat(2 * 0.7978845608028654);
-    const cubic: V = @splat(0.044715);
+    const two_sqrt_2_over_pi: V = @splat(gelu_scale);
+    const cubic: V = @splat(gelu_cubic);
     var i: usize = 0;
     while (i < out.len) : (i += L) {
         const rem = @min(L, out.len - i);
@@ -86,12 +89,13 @@ pub fn actMul(cx: *const Context, o: common.Payload("act_mul")) common.Error!voi
         return;
     }
     switch (o.act) {
+        // The same arithmetic as the vector kernels: the gelu tanh approximation written as a sigmoid.
         .silu => for (0..n) |i| {
-            out[i] = gate[i] / (1 + @exp(-gate[i])) * up[i];
+            out[i] = gate[i] / (1 + simd.expf(-gate[i])) * up[i];
         },
         .gelu => for (0..n) |i| {
             const g = gate[i];
-            out[i] = 0.5 * g * (1 + std.math.tanh(0.7978845608028654 * (g + 0.044715 * g * g * g))) * up[i];
+            out[i] = g / (1 + simd.expf(-gelu_scale * (g + gelu_cubic * g * g * g))) * up[i];
         },
     }
 }

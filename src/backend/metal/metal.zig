@@ -17,18 +17,7 @@ const Op = backend.Op;
 /// True in a build that contains this backend (the stub of a build without `-Dmetal` says false).
 pub const available = true;
 
-pub const Options = struct {
-    /// The largest buffer to create or wrap, in bytes; 0 means the device's limit. A small value lets tests
-    /// exercise the splitting of large mappings without gigabytes of memory.
-    max_buffer_bytes: usize = 0,
-    /// Whether to use the matrix units for products of many tokens (`mul_mm`): null asks the device, false makes every
-    /// product run on the vector kernel (what a GPU without matrix units does; tests use it to cover that path).
-    simdgroup_matrix: ?bool = null,
-    /// Whether the dispatches of a step may overlap, with a barrier only between ops that depend on each other: null
-    /// says yes unless the environment has USELESSINFER_METAL_SERIAL (the way to find out whether a wrong result comes
-    /// from a missing barrier); false runs them one after another.
-    concurrent: ?bool = null,
-};
+pub const Options = @import("options.zig").Options;
 
 /// What the backend has spent on its work since it was created or the stats were reset (`bench --profile` prints it).
 pub const Stats = struct {
@@ -105,7 +94,7 @@ pub fn create(gpa: Allocator, opts: Options) Error!Backend {
         .queue = queue,
         .page = page,
         .limit = limit,
-        .cx = .{ .gpa = gpa, .cache = pipelines.Cache.init(dev), .simdgroup_matrix = opts.simdgroup_matrix orelse (mtl.appleFamily(dev) >= 7), .concurrent = opts.concurrent orelse (std.c.getenv("USELESSINFER_METAL_SERIAL") == null) },
+        .cx = .{ .gpa = gpa, .cache = pipelines.Cache.init(dev), .simdgroup_matrix = opts.simdgroup_matrix orelse (mtl.appleFamily(dev) >= 7), .moe_mm_min_pairs = opts.moe_mm_min_pairs, .concurrent = opts.concurrent orelse (std.c.getenv("USELESSINFER_METAL_SERIAL") == null) },
         .vt = .{
             .kind = .metal,
             .caps = .{

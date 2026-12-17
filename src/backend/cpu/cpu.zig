@@ -11,6 +11,7 @@ const attention = @import("attention.zig");
 const common = @import("common.zig");
 const elementwise = @import("elementwise.zig");
 const matmul = @import("matmul.zig");
+const moe = @import("moe.zig");
 const norm_rope = @import("norm_rope.zig");
 pub const pool = @import("pool.zig");
 
@@ -209,6 +210,9 @@ fn submit(ctx: *anyopaque, ops: []const Op) Error!void {
             .attention => |o| attention.attention(cx, o),
             .act_mul => |o| elementwise.actMul(cx, o),
             .add => |o| elementwise.add(o),
+            .moe_route => |o| moe.route(cx, o),
+            .matmul_id => |o| moe.matmulId(cx, o),
+            .moe_combine => |o| moe.combine(cx, o),
         };
         i += 1;
     }

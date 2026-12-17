@@ -16,6 +16,7 @@ const elementwise = @import("ops/elementwise.zig");
 const norm_rope = @import("ops/norm_rope.zig");
 const attention = @import("ops/attention.zig");
 const matmul = @import("ops/matmul.zig");
+const moe = @import("ops/moe.zig");
 const rope_table = @import("ops/rope_table.zig");
 
 /// What encoding needs from the backend: the allocator and the pipelines.
@@ -24,6 +25,9 @@ pub const Context = struct {
     cache: pipelines.Cache,
     /// The GPU has matrix units (`simdgroup_matrix`: Apple family 7 and later), so products of many tokens are tiled.
     simdgroup_matrix: bool,
+    /// From this many pairs per expert (on average) a `matmul_id` that has scratch groups its pairs by expert and runs tiles
+    /// (`mul_mm_id`); fewer run a matrix-vector kernel per pair.
+    moe_mm_min_pairs: u32,
     /// The dispatches of a step may overlap: the encoder is concurrent, and ops that depend on each other are separated
     /// by a barrier.
     concurrent: bool,
@@ -73,6 +77,15 @@ pub const Encoder = struct {
     pub fn dispatch(e: *Encoder, groups: mtl.Size3, threads: mtl.Size3) void {
         e.n_dispatches += 1;
         mtl.dispatch(e.cmd, groups, threads);
+    }
+
+    /// Everything dispatched so far finishes before anything dispatched after this starts: for an op whose own dispatches
+    /// depend on each other. (A serial encoder does it anyway. The tracker keeps what the op recorded: the barrier only
+    /// orders more than it needs to.)
+    pub fn barrier(e: *Encoder) void {
+        if (!e.cx.concurrent) return;
+        mtl.barrier(e.cmd);
+        e.n_barriers += 1;
     }
 };
 
@@ -138,6 +151,9 @@ pub fn supports(op: *const Op) bool {
         .kv_write => |o| attention.supportsKvWrite(o),
         .act_mul => |o| elementwise.supportsActMul(o),
         .add => |o| elementwise.supportsAdd(o),
+        .moe_route => |o| moe.supportsRoute(o),
+        .matmul_id => |o| moe.supportsMatmulId(o),
+        .moe_combine => |o| moe.supportsCombine(o),
     };
 }
 
@@ -164,5 +180,8 @@ pub fn encode(e: *Encoder, op: *const Op) Error!void {
         .kv_write => |o| try attention.kvWrite(e, o),
         .act_mul => |o| try elementwise.actMul(e, o),
         .add => |o| try elementwise.add(e, o),
+        .moe_route => |o| try moe.route(e, o),
+        .matmul_id => |o| try moe.matmulId(e, o),
+        .moe_combine => |o| try moe.combine(e, o),
     }
 }

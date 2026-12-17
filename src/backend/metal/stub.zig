@@ -5,11 +5,7 @@ const backend = @import("../backend.zig");
 
 pub const available = false;
 
-pub const Options = struct {
-    max_buffer_bytes: usize = 0,
-    simdgroup_matrix: ?bool = null,
-    concurrent: ?bool = null,
-};
+pub const Options = @import("options.zig").Options;
 
 pub fn create(gpa: std.mem.Allocator, opts: Options) backend.Error!backend.Backend {
     _ = gpa;

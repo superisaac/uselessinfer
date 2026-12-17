@@ -2,7 +2,7 @@
 
 A single-binary, zero-dependency LLM inference engine written in Zig 0.16. It loads [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)
 models and generates text on the CPU with SIMD and a thread pool or on the Apple GPU with Metal, serving several requests
-at once from a paged KV cache; MoE models, a prefix cache and an HTTP server are on the roadmap. The code favors being
+at once from a paged KV cache, dense and MoE models; a prefix cache and an HTTP server are on the roadmap. The code favors being
 small and easy to extend over being clever: four extension seams (`Backend`, `Arch`, `Quant`, `KVSpec`) and plain structs
 everywhere else.
 
@@ -15,7 +15,7 @@ everywhere else.
 | M2 | CPU performance: SIMD, threads, integer dot products, K-quants, `bench` | done |
 | M3 | Engine core and KV-cache options: continuous batching, paged KV cache, sampler, `--parallel` | done |
 | M4 | Metal backend: zero-copy weights, matrix-unit matmul and attention, concurrent dispatch, `--backend` | done |
-| M5 | MoE models | planned |
+| M5 | MoE models: `moe_route` / `matmul_id` / `moe_combine`, OLMoE, Qwen3-MoE and Mixtral declarations, MoE fixtures | done |
 | M6 | Prefix cache, tiered KV, HTTP server | planned |
 
 The design, the milestone list and the measured facts behind them are in [`docs/plans/initiative.md`](docs/plans/initiative.md).
@@ -55,8 +55,16 @@ op and weight type on the GPU, reading the weights where the mapped file is. Smo
 and with an F32 twin of the model (same greedy tokens, last-token logits within 0.003 of the twin and 0.016 of llama.cpp's
 Metal run), and with the CPU backend within a tolerance, not bit for bit; the CPU backend stays the bit-exact one.
 
-Not yet: SentencePiece tokenizers (Llama 2, Mistral), chat formats other than ChatML, and other architectures (MoE
-models are M5).
+MoE models (M5) run on both backends through three new ops (`moe_route`, `matmul_id`, `moe_combine`): `olmoe` and
+`qwen3moe` are declared, and `llama` files with experts (Mixtral) load too, with shared experts and leading dense layers.
+OLMoE-1B-7B Q4_0 on the M2 Max reaches about 189 tokens/s prompt processing and 72.6 tokens/s generation on 8 CPU
+threads (`llama-bench` in the same minutes: 233 to 258 / 62.7 to 73.4) and 1501 / 221.6 tokens/s on Metal (`llama-bench`:
+2130 to 2942 / 206.7 to 215); on the same file our 32 greedy tokens and printed text agree with llama.cpp on both
+backends. Qwen3-MoE and Mixtral are covered by fixtures against the f64 reference model; no Qwen3-30B-A3B file was run
+here (18.6 GB, not on this machine), and Mixtral files need `--prompt-ids` because SentencePiece is not supported yet.
+
+Not yet: SentencePiece tokenizers (Llama 2, Mixtral), chat formats other than ChatML, split GGUF files, dense Qwen2 /
+Qwen3 architectures, and fast K-quant kernels on Metal (they are correct but slow: about 96 GB/s for Q4_K).
 
 ## Development
 

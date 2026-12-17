@@ -73,6 +73,19 @@ pub const AttnMeta = struct {
     window: u32 = 0,
 };
 
+/// How `moe_route` turns router logits into expert weights.
+pub const RouteParams = struct {
+    /// Divide the weights of the selected experts by their sum (Mixtral, Qwen3-MoE; OLMoE keeps the softmax values).
+    norm_topk: bool,
+    /// Multiplied into the weights last.
+    scale: f32 = 1,
+};
+
+/// Experts a token may use at most (the size of the selection a kernel keeps in registers or on the stack).
+pub const max_experts_used = 32;
+/// Experts a router may choose among at most.
+pub const max_experts = 512;
+
 pub const Op = union(enum) {
     /// out[:, i] = table[:, ids[i]] (dequantized to f32): embedding lookup, last-token selection.
     get_rows: struct { out: Tensor, table: Tensor, ids: Tensor },
@@ -90,7 +103,27 @@ pub const Op = union(enum) {
     act_mul: struct { out: Tensor, gate: Tensor, up: Tensor, act: Act },
     /// out = a + b; `out` may alias an input.
     add: struct { out: Tensor, a: Tensor, b: Tensor },
+    /// Pick the experts of every token: with `p = softmax(logits)` over `[n_experts, n_tok]`, `ids` `[k, n_tok]` (i32)
+    /// are the `k` largest (best first, a tie goes to the lower index) and `weights` `[k, n_tok]` their `p`, divided by
+    /// their sum when `p.norm_topk` (the sum is clamped below at 6.1e-5) and then multiplied by `p.scale`.
+    moe_route: struct { ids: Tensor, weights: Tensor, logits: Tensor, p: RouteParams },
+    /// `out[:, s, t] = w[expert ids[s, t]] * x[:, s or 0, t]` for every slot `s` and token `t`: `w` is `[n_in, n_out,
+    /// n_experts]` (any weight type), `x` `[n_in, n_x, n_tok]` with `n_x` 1 (every slot reads the token's row) or `k`
+    /// (a row per slot), `out` `[n_out, k, n_tok]`. `map` is optional scratch for a backend that groups the `(token, slot)`
+    /// pairs by expert: `matmulIdMapLen` i32, undefined afterwards. An id outside the experts is `InvalidArgument`
+    /// where it can be checked (the CPU) and clamped in a GPU kernel.
+    matmul_id: struct { out: Tensor, x: Tensor, w: Tensor, ids: Tensor, map: ?Tensor = null },
+    /// `out[:, t] = sum over s of weights[s, t] * y[:, s, t]`, then `+ shared[:, t]` when `shared` is given: `y` is `[n,
+    /// k, n_tok]`, `out` and `shared` `[n, n_tok]`. The terms are added one after the other in slot order, each product
+    /// rounded to f32 first. `out` may alias `shared`, not `y`.
+    moe_combine: struct { out: Tensor, y: Tensor, weights: Tensor, shared: ?Tensor = null },
 };
+
+/// The i32 of the `map` scratch of `matmul_id` for `n_experts` experts and `k` slots of `n_tok` tokens: a start offset for
+/// every expert and one past the last, then every pair once, grouped by expert, whatever the ids are.
+pub fn matmulIdMapLen(n_experts: u32, k: u32, n_tok: u32) u32 {
+    return n_experts + 1 + k * n_tok;
+}
 
 pub const Backend = struct {
     ctx: *anyopaque,
@@ -227,6 +260,18 @@ pub const Cmd = struct {
 
     pub fn add(c: *Cmd, out: Tensor, a: Tensor, b: Tensor) !void {
         try c.ops.append(c.gpa, .{ .add = .{ .out = out, .a = a, .b = b } });
+    }
+
+    pub fn moeRoute(c: *Cmd, ids: Tensor, weights: Tensor, logits: Tensor, p: RouteParams) !void {
+        try c.ops.append(c.gpa, .{ .moe_route = .{ .ids = ids, .weights = weights, .logits = logits, .p = p } });
+    }
+
+    pub fn matmulId(c: *Cmd, out: Tensor, x: Tensor, w: Tensor, ids: Tensor, map: ?Tensor) !void {
+        try c.ops.append(c.gpa, .{ .matmul_id = .{ .out = out, .x = x, .w = w, .ids = ids, .map = map } });
+    }
+
+    pub fn moeCombine(c: *Cmd, out: Tensor, y: Tensor, weights: Tensor, shared: ?Tensor) !void {
+        try c.ops.append(c.gpa, .{ .moe_combine = .{ .out = out, .y = y, .weights = weights, .shared = shared } });
     }
 };
 

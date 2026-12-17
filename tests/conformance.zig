@@ -11,6 +11,7 @@ const Tensor = ui.tensor.Tensor;
 const DType = ui.dtype.DType;
 const quant = ui.quant;
 const kv_tests = @import("conformance_kv.zig");
+const moe_tests = @import("conformance_moe.zig");
 
 /// What a backend is measured against.
 pub const Config = struct {
@@ -112,20 +113,20 @@ fn expectCloseTo(want: []const f32, got: []const f32, magnitude: []const f32, re
     }
 }
 
-const weight_dtypes = [_]DType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_k, .q5_k, .q6_k };
+pub const weight_dtypes = [_]DType{ .f32, .f16, .bf16, .q8_0, .q4_0, .q4_k, .q5_k, .q6_k };
 
 /// Encoded weight rows plus their decoded f32 values (the oracle's input).
 const Weights = struct {
     bytes: []align(8) u8,
     decoded: []f32,
 
-    fn deinit(w: Weights, gpa: Allocator) void {
+    pub fn deinit(w: Weights, gpa: Allocator) void {
         gpa.free(w.bytes);
         gpa.free(w.decoded);
     }
 };
 
-fn makeWeights(h: *Harness, dtype: DType, n_in: usize, n_rows: usize) !Weights {
+pub fn makeWeights(h: *Harness, dtype: DType, n_in: usize, n_rows: usize) !Weights {
     const row_bytes = dtype.rowBytes(n_in);
     const bytes = try h.gpa.alignedAlloc(u8, .@"8", row_bytes * n_rows);
     errdefer h.gpa.free(bytes);
@@ -157,7 +158,7 @@ fn makeWeights(h: *Harness, dtype: DType, n_in: usize, n_rows: usize) !Weights {
 
 /// What the oracle multiplies with the decoded weights: the activations as the weight format's integer kernel sees
 /// them (quantized to its `dot_type` and decoded again), or unchanged for the formats that keep f32 activations.
-fn oracleActivations(h: *const Harness, dtype: DType, x: []f32) void {
+pub fn oracleActivations(h: *const Harness, dtype: DType, x: []f32) void {
     if (!h.cfg.quantize_acts) return;
     const act_type = quant.get(dtype).dot_type orelse return;
     switch (act_type) {
@@ -167,10 +168,9 @@ fn oracleActivations(h: *const Harness, dtype: DType, x: []f32) void {
     }
 }
 
-/// Output sizes that are not multiples of four and many chunks, token counts around the tile sizes (a GPU takes few tokens
-/// a few at a time with a vector kernel, and from 33 on tiles of 64 x 32 on its matrix units: whole tiles, partial ones,
-/// several of each).
-const matmul_shapes = [_]struct { n_out: u32, n_tok: u32 }{
+/// Output sizes that are not multiples of four and many chunks, token counts around the tile sizes (a GPU takes up to 32
+/// tokens with a vector kernel and from 33 on tiles of 64 x 32 on its matrix units: whole tiles, partial ones, several).
+pub const matmul_shapes = [_]struct { n_out: u32, n_tok: u32 }{
     .{ .n_out = 7, .n_tok = 1 },
     .{ .n_out = 7, .n_tok = 5 },
     .{ .n_out = 7, .n_tok = 9 },
@@ -434,6 +434,13 @@ pub fn runWith(gpa: Allocator, be: Backend, cfg: Config) !void {
     if (has.contains(.act_mul) and has.contains(.add)) try testElementwise(&h);
     if (has.contains(.kv_write)) try kv_tests.testKvWrite(&h);
     if (has.contains(.kv_write) and has.contains(.attention)) try kv_tests.testAttentionAll(&h);
+    if (has.contains(.moe_route)) try moe_tests.testRoute(&h);
+    if (has.contains(.matmul_id)) {
+        try moe_tests.testMatmulId(&h);
+        try moe_tests.testMatmulIdAgreesWithMatmul(&h);
+        try moe_tests.testMatmulIdRejects(&h);
+    }
+    if (has.contains(.moe_combine)) try moe_tests.testCombine(&h);
 }
 
 test "cpu backend conformance" {
@@ -452,50 +459,4 @@ test "cpu backend conformance, scalar kernels" {
     const be = try ui.cpu.createWith(std.testing.allocator, std.testing.io, .{ .threads = 1, .simd = false });
     defer be.deinit();
     try runAll(std.testing.allocator, be);
-}
-
-/// One matmul on seeded random data, as the f32 result.
-fn matmulOn(gpa: Allocator, be: Backend, dtype: DType, n_out: u32, n_tok: u32) ![]f32 {
-    var h = try Harness.init(gpa, be, 1 << 22);
-    defer h.deinit();
-    const n_in = 512;
-    const w = try makeWeights(&h, dtype, n_in, n_out);
-    defer w.deinit(gpa);
-    const x = try h.randVec(n_in * n_tok, 1);
-    defer gpa.free(x);
-    const w_t = try h.upload(dtype, &.{ n_in, n_out }, w.bytes);
-    const x_t = try h.f32Tensor(&.{ n_in, n_tok }, x);
-    const out_t = try h.ws.alloc(.f32, &.{ n_out, n_tok });
-    try h.run(.{ .matmul = .{ .out = out_t, .x = x_t, .w = w_t } });
-    return h.read(out_t);
-}
-
-test "matmul results do not depend on the thread count or the instruction set" {
-    const gpa = std.testing.allocator;
-    const configs = [_]ui.cpu.Options{
-        .{ .threads = 1, .simd = false },
-        .{ .threads = 1, .simd = true },
-        .{ .threads = 3, .simd = true },
-        .{ .threads = 4, .simd = false },
-        .{ .threads = 8, .simd = true },
-    };
-    for (weight_dtypes) |dtype| for (matmul_shapes) |shape| {
-        var results: [configs.len][]f32 = undefined;
-        var made: usize = 0;
-        defer for (results[0..made]) |r| gpa.free(r);
-        for (configs) |cfg| {
-            const be = try ui.cpu.createWith(gpa, std.testing.io, cfg);
-            defer be.deinit();
-            results[made] = try matmulOn(gpa, be, dtype, shape.n_out, shape.n_tok);
-            made += 1;
-        }
-        // The integer kernels give the same bits whatever the split and the instruction set. The float formats
-        // sum in a different order with and without SIMD, but not with a different number of threads.
-        const integer = quant.get(dtype).dot_type != null;
-        const scalar_group = [_]usize{ 0, 3 };
-        const simd_group = [_]usize{ 1, 2, 4 };
-        for (scalar_group[1..]) |i| try std.testing.expectEqualSlices(u32, @ptrCast(results[scalar_group[0]]), @ptrCast(results[i]));
-        for (simd_group[1..]) |i| try std.testing.expectEqualSlices(u32, @ptrCast(results[simd_group[0]]), @ptrCast(results[i]));
-        if (integer) try std.testing.expectEqualSlices(u32, @ptrCast(results[0]), @ptrCast(results[1]));
-    };
 }

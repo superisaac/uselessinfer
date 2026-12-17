@@ -106,6 +106,25 @@ pub const Access = struct {
                 a.read(o.b);
                 a.write(o.out);
             },
+            .moe_route => |o| {
+                a.read(o.logits);
+                a.write(o.ids);
+                a.write(o.weights);
+            },
+            .matmul_id => |o| {
+                a.read(o.x);
+                a.read(o.w);
+                a.read(o.ids);
+                a.write(o.out);
+                // The pairs grouped by expert are scratch that the op both writes and reads.
+                if (o.map) |m| a.update(m);
+            },
+            .moe_combine => |o| {
+                a.read(o.y);
+                a.read(o.weights);
+                if (o.shared) |s| a.read(s);
+                a.write(o.out);
+            },
         }
         return a;
     }
@@ -257,4 +276,83 @@ test "kv_write writes, and attention reads, the whole of both caches" {
         after_attention.record(Access.of(&attn));
         try testing.expect(after_attention.needsBarrier(Access.of(&matmulOp(&a, 20000, 21000, cache + 128))));
     }
+}
+
+fn idTensor(buf: *const Buffer, off: usize, n: u32) Tensor {
+    return Tensor.init(buf, off, .i32, &.{n});
+}
+
+/// A `matmul_id` of the activation at byte 2000 with the experts at `w`, for the ids at byte 100.
+fn idOp(buf: *const Buffer, w: usize, out: usize, map: ?usize) Op {
+    return .{ .matmul_id = .{
+        .out = tensor(buf, out, 16),
+        .x = tensor(buf, 2000, 16),
+        .w = tensor(buf, w, 16),
+        .ids = idTensor(buf, 100, 8),
+        .map = if (map) |m| idTensor(buf, m, 8) else null,
+    } };
+}
+
+/// A `moe_route` of the logits at byte 300 into the ids at byte 100 and their weights at byte 200.
+fn routeOp(buf: *const Buffer) Op {
+    return .{ .moe_route = .{ .ids = idTensor(buf, 100, 8), .weights = tensor(buf, 200, 8), .logits = tensor(buf, 300, 16), .p = undefined } };
+}
+
+test "the expert ops read their inputs and write their outputs; the scratch of matmul_id is both" {
+    const a = fakeBuffer(&fake_a);
+    const route = Access.of(&routeOp(&a));
+    try testing.expectEqual(@as(usize, 1), route.n_reads); // the logits
+    try testing.expectEqual(@as(usize, 2), route.n_writes); // the ids and their weights
+
+    const plain = Access.of(&idOp(&a, 3000, 5000, null));
+    try testing.expectEqual(@as(usize, 3), plain.n_reads); // x, the experts, the ids
+    try testing.expectEqual(@as(usize, 1), plain.n_writes);
+    const grouped = Access.of(&idOp(&a, 3000, 5000, 7000));
+    try testing.expectEqual(@as(usize, 4), grouped.n_reads);
+    try testing.expectEqual(@as(usize, 2), grouped.n_writes);
+
+    var combine: Op = .{ .moe_combine = .{ .out = tensor(&a, 9000, 16), .y = tensor(&a, 5000, 16), .weights = tensor(&a, 200, 8), .shared = null } };
+    const without = Access.of(&combine);
+    try testing.expectEqual(@as(usize, 2), without.n_reads);
+    try testing.expectEqual(@as(usize, 1), without.n_writes);
+    combine.moe_combine.shared = tensor(&a, 9000, 16);
+    const with = Access.of(&combine);
+    try testing.expectEqual(@as(usize, 3), with.n_reads);
+    try testing.expectEqual(@as(usize, 1), with.n_writes);
+}
+
+test "the expert products wait for the router, and share a scratch only when they wait for each other" {
+    const a = fakeBuffer(&fake_a);
+    var t: Tracker = .{};
+    t.record(Access.of(&routeOp(&a)));
+    // The ids (and the weights, for the combination) are what the router writes.
+    try testing.expect(t.needsBarrier(Access.of(&idOp(&a, 3000, 5000, null))));
+    const combine: Op = .{ .moe_combine = .{ .out = tensor(&a, 9000, 16), .y = tensor(&a, 5000, 16), .weights = tensor(&a, 200, 8), .shared = null } };
+    try testing.expect(t.needsBarrier(Access.of(&combine)));
+
+    // After the barrier the gate and up products run side by side: they share the input and the ids, nothing else...
+    t.clear();
+    t.record(Access.of(&idOp(&a, 3000, 5000, 7000)));
+    try testing.expect(!t.needsBarrier(Access.of(&idOp(&a, 4000, 6000, 8000))));
+    try testing.expect(!t.needsBarrier(Access.of(&idOp(&a, 4000, 6000, null))));
+    // ... unless they write the same scratch, or one reads what the other wrote.
+    try testing.expect(t.needsBarrier(Access.of(&idOp(&a, 4000, 6000, 7000))));
+    try testing.expect(t.needsBarrier(Access.of(&matmulOp(&a, 5000, 20000, 21000))));
+    // The combination reads what the products wrote, and nothing else of it.
+    try testing.expect(t.needsBarrier(Access.of(&combine)));
+    const elsewhere: Op = .{ .moe_combine = .{ .out = tensor(&a, 9000, 16), .y = tensor(&a, 11000, 16), .weights = tensor(&a, 12000, 8), .shared = null } };
+    try testing.expect(!t.needsBarrier(Access.of(&elsewhere)));
+}
+
+test "a combination in place waits for the shared block it adds to" {
+    const a = fakeBuffer(&fake_a);
+    var t: Tracker = .{};
+    t.record(Access.of(&matmulOp(&a, 0, 1000, 9000))); // the shared block writes the output
+    const in_place: Op = .{ .moe_combine = .{ .out = tensor(&a, 9000, 16), .y = tensor(&a, 5000, 16), .weights = tensor(&a, 200, 8), .shared = tensor(&a, 9000, 16) } };
+    try testing.expect(t.needsBarrier(Access.of(&in_place)));
+    t.clear();
+    t.record(Access.of(&in_place));
+    // Whatever reads the sum waits, and a later step's shared block may not overwrite it unnoticed.
+    try testing.expect(t.needsBarrier(Access.of(&matmulOp(&a, 9000, 20000, 21000))));
+    try testing.expect(t.needsBarrier(Access.of(&matmulOp(&a, 0, 1000, 9000))));
 }

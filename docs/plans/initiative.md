@@ -184,7 +184,7 @@ pub const Tensor = struct {
 
 - `gguf.File.open`: read-only mmap (`std.Io.File.MemoryMap`) → parse the header (magic `GGUF`, version 3, `tensor_count` u64, `kv_count` u64) → metadata table → tensor-info table (name → dtype, ne, offset). The data region starts at `align_up(end of info, general.alignment)` (default alignment 32); tensor `offset` is relative to the data region.
 - **Large arrays are not expanded.** `tokenizer.ggml.tokens / scores / merges` only record `(offset, count, elem_type)`; the tokenizer builds its tables once.
-- **Split files.** Recognize `*-0000N-of-0000M.gguf` (`split.no` / `split.count`) and merge into one view. The local `llama-gguf-split` can generate test shards. **Deferred to M5** (the first split models are the large MoE targets); until then a sharded model fails to load with a missing-tensor error.
+- **Split files.** Recognize `*-0000N-of-0000M.gguf` (`split.no` / `split.count`) and merge into one view. The local `llama-gguf-split` can generate test shards. **Deferred to M5, then left open** (the first split models are the large MoE targets; M5 did not implement them); until then a sharded model fails to load with a missing-tensor error.
 - **Defensive parsing (GGUF is untrusted input).** All lengths and offsets use checked arithmetic and are compared against the file size; caps on kv count, tensor count, string and array length; big-endian files are rejected; failures return errors. Backed by fuzz tests.
 - **Mixed quantization.** Tensors in one file may have different types. In the local "Q4_0" model `output.weight` is Q6_K (Appendix C).
 - **Tied embeddings.** If `output.weight` is missing, fall back to `token_embd.weight` (SmolLM2 does this).
@@ -502,7 +502,7 @@ Server (M6): `std.http.Server` implementing `/v1/chat/completions`, `/v1/complet
 | Op conformance | Per `backend × dtype`, compare with `tests/ref_ops.zig` (naive, f64 accumulation). Tolerance: f32 relative 1e-5, f16 / quantized 1e-2. **A new backend must be all green.** | CI (CPU), local (Metal) |
 | End-to-end diffing | The local llama.cpp tools: `llama-tokenize` (tokenizer gold standard), `llama-eval-callback` (per-layer tensor statistics, to find the first diverging layer), `llama-cli --temp 0` (greedy sequence), `llama-perplexity` (quality), `llama-bench` (performance) | Local; skipped when models are missing |
 | Fuzz / property | Mutation fuzzing of GGUF headers and kv; random KV-manager operation sequences; scheduler invariants | Short runs in CI, long runs locally |
-| Fixtures | `src/model/fixture.zig` generates deterministic random tiny llama models (any weight type) as GGUF bytes through `gguf/writer.zig`; an MoE variant joins with M5. This machine has no Python `gguf` / numpy, so the generator is written in Zig. `tests/ref_model.zig` is a naive f64 forward pass over such files, the oracle of `tests/model_e2e.zig` | CI |
+| Fixtures | `src/model/fixture.zig` generates deterministic random tiny llama models (any weight type) as GGUF bytes through `gguf/writer.zig`; an MoE variant landed with M5. This machine has no Python `gguf` / numpy, so the generator is written in Zig. `tests/ref_model.zig` is a naive f64 forward pass over such files, the oracle of `tests/model_e2e.zig` | CI |
 
 **Numerical acceptance** (greedy decoding can flip on near-ties because of accumulation order, so we cannot require bit-identical tokens):
 
@@ -559,7 +559,7 @@ llama-bench -m MODEL.gguf -p 512 -n 128 -r 2 -ngl 0,99 -t 8 -o md   # ngl 0 = CP
 | M2 | CPU performance (SIMD / threads / K-quants) | M1 | 2 wk | [x] |
 | M3 | Engine core + KV options | M1 | 2–3 wk | [x] |
 | M4 | Metal backend | M1 (parallel with M3) | 3–4 wk | [x] |
-| M5 | MoE | M3, M4 | 2 wk | [ ] |
+| M5 | MoE | M3, M4 | 2 wk | [x] |
 | M6 | Prefix cache + tiering + serving | M3, M5 | 2–3 wk | [ ] |
 | M7 | Extension pool (as needed) | - | - | [ ] |
 
@@ -653,6 +653,15 @@ uselessinfer run -m SmolLM2-135M-Instruct-Q8_0.gguf -p "The capital of France is
 
 - **Scope:** `moe_route` / `matmul_id` / `moe_combine` (CPU + Metal); olmoe, qwen3moe and mixtral architectures; shared experts and leading dense layers; Q4_K / Q6_K usable on Metal; MoE fixtures.
 - **Acceptance:** OLMoE q4_0 / q8_0 match llama.cpp; Qwen3-30B-A3B Q4_K_M runs and meets the M5 target in §8.
+
+**As built (M5).** The MoE ops, models and tests landed on both backends and the acceptance commands pass on OLMoE-1B-7B q4_0 and q8_0; the Qwen3-30B-A3B run is open (the 18.6 GB file is not on this machine) and split GGUF files (§6.2) were not implemented. The plan, the design, the oracle runs and the full list of deviations are in [`m5-moe.md`](m5-moe.md) (section 7).
+
+- **Structure.** Three ops (`moe_route`, `matmul_id` with an optional grouping `map`, `moe_combine`) in the `Backend` seam; CPU kernels in `src/backend/cpu/moe.zig` (counting sort by expert, the activation rows quantized once per call, four-row dots); Metal kernels in `kernels/moe.metal` with a simdgroup-per-token router, a single-threadgroup atomic `moe_map` and two `matmul_id` paths chosen by pairs per expert (`mul_mm_id` tiles above `moe_mm_min_pairs` 11, `mul_mv_id` below; measured crossover about 90 tokens on OLMoE); `olmoe` and `qwen3moe` declarations plus `llama` with experts (Mixtral), qk-norm (`full_width` / `per_head`), shared experts and leading dense layers in the model layer; MoE fixtures and the f64 oracle. `simd.expf` is now the `exp` of every CPU kernel that takes `exp` of data (the router, attention softmax, SiLU / GELU): `@exp` on f32 resolved to compiler_rt's `expf` in an executable and to libSystem's in a test binary, and one ulp in a router weight moved a logit by 0.03 on OLMoE.
+- **Speed (OLMoE-1B-7B q4_0, M2 Max, ReleaseFast, llama.cpp in the same minutes under load average 6 to 9).** CPU 8 threads: pp512 189 / tg128 72.6 t/s (loaded run 175 / 71.1; llama.cpp 233 to 258 / 62.7 to 73.4; targets 155 / 71 met). Metal: pp512 1501 / tg128 221.6 t/s clean (loaded run 1489 / 213.7; llama.cpp 2130 to 2942 / 206.7 to 215; targets 1390 / 214 met, tg at the line under load). A decode step is 340 dispatches and 259 barriers. SmolLM2 Q8_0 on the same binary: CPU 1723 / 314 t/s, Metal 16.0k / 367 t/s, no regression from M4.
+- **What mattered.** `map` was split into `map` and `map_up` for the gate and up products so the barrier tracker can overlap them (275 to 259 barriers, +5% tg); `moe_map` as one threadgroup with atomics; the Q4_0 mat-vec (`mv_q4_0`, masked nibbles against pre-divided activations) for the experts' decode; a bit-identical Q6_K vector dot on the CPU for the lm head. Mutation testing of the Metal kernels and hazards (about fifty mutants) found two missing conformance cases (expert ties 32 apart within a lane; an expert with more pair tiles than the grid has), which were added.
+- **Oracle.** `compare_generate.py` on the default prompt passes for q4_0 and q8_0 on both backends: CPU `--direct` identical tokens and text (largest logit diff 0.018 / 0.074), Metal `--direct --ref-gpu` identical with 1e-4 / 5e-4. Metal matches llama.cpp's Metal run to 0.0052 on 55- and 120-token prompts too (the q8_0 120-token run diverges once at a gap of 0.0108, just over the near-tie rule). The CPU on the longer prompts falls outside the 1e-2 near-tie rule (q4_0 at 55 tokens, both at 120); on the same prompt llama.cpp's own CPU and Metal runs differ by 6.6% in logit sum and our CPU with SIMD on and off by 0.2 in the logits, so the integer activation rounding itself is larger than the rule there. The model-gated OLMoE test records llama.cpp's first and last logits and 32 greedy tokens and passes on both targets.
+- **Deviations from the draft.** Split GGUF files (§6.2) stayed open; Qwen3-30B-A3B was not run (file absent); Mixtral needs `--prompt-ids` (SentencePiece); only the MoE architectures were added (no dense qwen2 / qwen3 declarations); `Options` moved to `src/backend/metal/options.zig` so the stub compiles with `-Dmetal=false`; the CPU validates `map` without using it; `moe_map` caps at 512 experts (above, the vector kernel runs); the Metal K-quant kernels are still slow (about 96 GB/s Q4_K, 164 GB/s Q6_K).
+- **Size budget (§3, item 8).** Measured at the end of M5 on `src/` with the `test "..."` blocks removed: 12.6k lines of core Zig, 10.0k without comments and blank lines (M4: 11.4k and 9.0k). Counting comments the soft limit is passed by 26% and without comments it is at the limit; the 254 new `.metal` lines are excluded. No file is over 500 lines.
 
 ### M6 Prefix Cache + Tiering + Serving
 

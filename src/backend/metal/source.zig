@@ -10,6 +10,7 @@ pub const text: []const u8 = "#include <metal_stdlib>\nusing namespace metal;\n\
     @embedFile("kernels/elementwise.metal") ++ "\n" ++
     @embedFile("kernels/norm_rope.metal") ++ "\n" ++
     @embedFile("kernels/matmul.metal") ++ "\n" ++
+    @embedFile("kernels/moe.metal") ++ "\n" ++
     @embedFile("kernels/attention.metal") ++ "\n" ++
     @embedFile("kernels/attention_mm.metal");
 

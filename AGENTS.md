@@ -59,6 +59,9 @@ parameterizes the model and engine tests over `cpu` (bit-exact) and `metal` (a t
 backend conformance suite on the GPU. Two things learned the hard way: a `simdgroup_barrier` does not order lane accesses
 against `simdgroup_load` / `simdgroup_store` (use `threadgroup_barrier`, with all simdgroups on the same path), and the
 conformance harness poisons the workspace with NaN so that a read of memory nothing wrote shows.
+`tests/metal.zig` and `tests/conformance_cpu.zig` run the same suite a second time on a GPU whose families of kernels are
+forced one way or the other, and on several CPU thread counts and SIMD settings; the MoE ops of the suite live in
+`tests/conformance_moe.zig`, and `tests/model_moe.zig` holds the MoE model, engine and real-OLMoE tests.
 llama.cpp tools (`llama-cli`, `llama-tokenize`, `llama-eval-callback`, `llama-bench`) are the reference oracle for tests.
 
 ## Architecture: four extension seams
@@ -78,6 +81,10 @@ Everything else is a plain struct; avoid inheritance and plugin systems.
 - No allocation in the hot path: use the per-step arena and the pre-sized workspace.
 - Every op has a naive reference implementation and a conformance test before any optimized version.
 - Unit tests live next to the code; tests that need model files read `USELESSINFER_MODELS` and skip when it is unset.
+- CPU kernels take `exp` from `core/simd.zig` (`simd.expf`, the one-lane form of the vector kernel's polynomial), not
+  `@exp`: that calls the libm of the build, which is compiler_rt's in an executable and the system's in a test binary,
+  and the two disagree in the last bit on some inputs. The same goes for other libm calls on data (the CPU determinism
+  tests across binaries found it on the router's softmax).
 - Reference projects (llama.cpp, vLLM, oMLX, MLX) are for reading the design only; do not copy their code.
 - The project is MIT-licensed.
 - Run test and lint before each auto commit

@@ -98,7 +98,55 @@ test "q6_k decoding matches the closed-form layout" {
 /// the activation's precomputed group sum (`bsums`).
 pub fn Kernels(comptime use_simd: bool) type {
     return struct {
+        const V16u = @Vector(16, u8);
+        const V16i = @Vector(16, i8);
+
+        fn load16(p: [*]const u8) V16u {
+            return @as(*align(1) const V16u, @ptrCast(p)).*;
+        }
+
+        /// The vector form of `addBlockScalar`: the 6-bit quants of 16 positions in each of the four quarters of a half are
+        /// unpacked with a few byte operations, the group sums are the same integers, and they meet the float accumulator in the
+        /// same order, so the result is bit for bit the scalar one.
+        fn addBlockVector(w: *const Block, x: *const q8_k.Block, acc: *f32) void {
+            const d = @as(f32, w.d) * x.d;
+            const low: V16u = @splat(0x0F);
+            const two: V16u = @splat(3);
+            const s2: @Vector(16, u3) = @splat(2);
+            const s4: @Vector(16, u3) = @splat(4);
+            const s6: @Vector(16, u3) = @splat(6);
+            inline for (0..2) |half| {
+                const ql = w.ql[half * 64 ..].ptr;
+                const qh = w.qh[half * 32 ..].ptr;
+                var isums: [8]i32 = undefined;
+                inline for (0..2) |part| {
+                    const a = load16(ql + part * 16); // quarters 0 and 2 (low and high nibbles)
+                    const b = load16(ql + 32 + part * 16); // quarters 1 and 3
+                    const h = load16(qh + part * 16);
+                    const quarters = [4]V16u{
+                        (a & low) | ((h & two) << s4),
+                        (b & low) | (((h >> s2) & two) << s4),
+                        (a >> s4) | (((h >> s4) & two) << s4),
+                        (b >> s4) | ((h >> s6) << s4),
+                    };
+                    inline for (0..4) |quad| {
+                        const g = quad * 2 + part;
+                        const xg: V16i = @as(*align(1) const V16i, @ptrCast(x.qs[(half * 8 + g) * 16 ..].ptr)).*;
+                        const dot = @reduce(.Add, simd.sdot(@splat(0), @as(V16i, @bitCast(quarters[quad])), xg));
+                        isums[g] = dot - 32 * @as(i32, x.bsums[half * 8 + g]);
+                    }
+                }
+                const sc = w.scales[half * 8 ..];
+                inline for (0..8) |g| acc.* += d * @as(f32, @floatFromInt(sc[g])) * @as(f32, @floatFromInt(isums[g]));
+            }
+        }
+
         fn addBlock(w: *const Block, x: *const q8_k.Block, acc: *f32) void {
+            if (comptime use_simd) return addBlockVector(w, x, acc);
+            addBlockScalar(w, x, acc);
+        }
+
+        fn addBlockScalar(w: *const Block, x: *const q8_k.Block, acc: *f32) void {
             const d = @as(f32, w.d) * x.d;
             for (0..2) |half| {
                 const ql = w.ql[half * 64 ..];

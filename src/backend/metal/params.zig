@@ -110,8 +110,76 @@ pub const Attention = extern struct {
     min_new: u32,
 };
 
+/// `moe_route`: `n_tok` rows of `n_expert` logits (`logits_nb1` bytes apart) to the `k` best of each, written to rows of
+/// `ids` and `weights` (`ids_nb1` and `w_nb1` bytes apart); `norm` divides the weights by their sum.
+pub const MoeRoute = extern struct {
+    n_expert: u32,
+    k: u32,
+    n_tok: u32,
+    logits_nb1: u32,
+    ids_nb1: u32,
+    w_nb1: u32,
+    norm: u32,
+    scale: f32,
+};
+
+/// `mul_mv_id`: pair `t * k + s` against the matrix of expert `ids[s, t]` of a stack `w_nb2` bytes apart. `x` has `n_x` rows
+/// per token (1: every slot reads the first), `x_nb1` and `x_nb2` bytes between its rows and tokens; `out` is
+/// `[n_out, k, n_tok]` with `out_nb1` and `out_nb2` between slots and tokens.
+pub const MulMvId = extern struct {
+    n_in: u32,
+    n_out: u32,
+    k: u32,
+    n_x: u32,
+    n_expert: u32,
+    w_nb1: u32,
+    w_nb2: u32,
+    x_nb1: u32,
+    x_nb2: u32,
+    out_nb1: u32,
+    out_nb2: u32,
+    ids_nb1: u32,
+};
+
+/// `moe_map`: the pairs of `n_tok` tokens of `k` slots, grouped by expert.
+pub const MoeMap = extern struct {
+    n_expert: u32,
+    k: u32,
+    n_tok: u32,
+    ids_nb1: u32,
+};
+
+/// `mul_mm_id`: the same product as `MulMvId` for the pairs `map` lists, in tiles.
+pub const MulMmId = extern struct {
+    n_in: u32,
+    n_out: u32,
+    k: u32,
+    n_x: u32,
+    n_expert: u32,
+    w_nb1: u32,
+    w_nb2: u32,
+    x_nb1: u32,
+    x_nb2: u32,
+    out_nb1: u32,
+    out_nb2: u32,
+};
+
+/// `moe_combine`: `n` elements of `n_tok` tokens from `k` slots (`y_nb1` and `y_nb2` bytes apart), their weights (`w_nb1`
+/// between tokens), and the optional shared output.
+pub const MoeCombine = extern struct {
+    n: u32,
+    k: u32,
+    n_tok: u32,
+    y_nb1: u32,
+    y_nb2: u32,
+    w_nb1: u32,
+    out_nb1: u32,
+    shared_nb1: u32,
+    has_shared: u32,
+};
+
 /// Every parameter struct, for the generation of the shader declarations.
-const all = .{ Elementwise, GetRows, Rmsnorm, KvWrite, Rope, MulMv, MulMm, Attention };
+const all = .{ Elementwise, GetRows, Rmsnorm, KvWrite, Rope, MulMv, MulMm, Attention, MoeRoute, MulMvId, MoeMap, MulMmId, MoeCombine };
 
 /// The name of a struct as the shaders know it: the last component of its Zig type name.
 fn structName(comptime T: type) []const u8 {

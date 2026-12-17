@@ -1,5 +1,6 @@
-//! A deterministic tiny llama model as GGUF bytes, so tests need no model files. The weights are
-//! random but scaled so activations stay of order one; they carry no tokenizer.
+//! A deterministic tiny model as GGUF bytes, so tests need no model files: llama by default, any architecture of the
+//! registry through `Options.arch` (with its qk-norm weights), and a mixture-of-experts feed-forward block when `n_expert`
+//! is set. The weights are random but scaled so activations stay of order one; they carry no tokenizer.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const gguf = @import("../gguf/gguf.zig");
@@ -8,8 +9,11 @@ const backend = @import("../backend/backend.zig");
 const cpu = @import("../backend/cpu/cpu.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const DType = @import("../core/dtype.zig").DType;
+const arch_mod = @import("arch.zig");
 
 pub const Options = struct {
+    /// `general.architecture`, which names the keys and says which tensors the model has (qk-norm, experts).
+    arch: []const u8 = "llama",
     n_layer: u32 = 2,
     n_embd: u32 = 64,
     n_head: u32 = 4,
@@ -30,28 +34,62 @@ pub const Options = struct {
     untied: bool = false,
     /// Written as `llama.attention.sliding_window` when not 0 (whether any layer slides is up to the `Arch`).
     sliding_window: u32 = 0,
+    /// Experts per feed-forward block and how many a token uses; 0 experts is a dense model.
+    n_expert: u32 = 0,
+    n_expert_used: u32 = 0,
+    /// Feed-forward width of an expert; 0 means `n_ff`.
+    n_ff_exp: u32 = 0,
+    /// A block every token goes through besides the experts: how many of them, and the total width (0: `n_ff_exp` each).
+    n_expert_shared: u32 = 0,
+    n_ff_shexp: u32 = 0,
+    /// The first layers keep a dense feed-forward block.
+    n_dense_leading: u32 = 0,
+    /// Written as `{arch}.expert_weights_norm` when not null, and as `expert_weights_scale` when not 1.
+    expert_weights_norm: ?bool = null,
+    expert_weights_scale: f32 = 1,
     seed: u64 = 1,
 };
 
+/// The `{arch}.{suffix}` key.
+fn key(buf: []u8, arch: []const u8, suffix: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}.{s}", .{ arch, suffix }) catch unreachable;
+}
+
 pub fn tinyLlama(gpa: Allocator, o: Options) ![]u8 {
+    const arch = arch_mod.find(o.arch).?;
     var w = try gguf.Writer.init(gpa, 32);
     defer w.deinit();
-    try w.addString("general.architecture", "llama");
-    try w.addU32("llama.block_count", o.n_layer);
-    try w.addU32("llama.context_length", o.n_ctx);
-    try w.addU32("llama.embedding_length", o.n_embd);
-    try w.addU32("llama.feed_forward_length", o.n_ff);
-    try w.addU32("llama.attention.head_count", o.n_head);
-    try w.addU32("llama.attention.head_count_kv", o.n_head_kv);
-    try w.addU32("llama.attention.key_length", o.head_dim);
-    try w.addU32("llama.attention.value_length", o.head_dim);
-    try w.addF32("llama.attention.layer_norm_rms_epsilon", 1e-5);
-    try w.addU32("llama.rope.dimension_count", if (o.rope_dims == 0) o.head_dim else o.rope_dims);
-    try w.addF32("llama.rope.freq_base", o.rope_base);
-    if (o.sliding_window != 0) try w.addU32("llama.attention.sliding_window", o.sliding_window);
+    var kb: [64]u8 = undefined;
+    try w.addString("general.architecture", o.arch);
+    try w.addU32(key(&kb, o.arch, "block_count"), o.n_layer);
+    try w.addU32(key(&kb, o.arch, "context_length"), o.n_ctx);
+    try w.addU32(key(&kb, o.arch, "embedding_length"), o.n_embd);
+    try w.addU32(key(&kb, o.arch, "feed_forward_length"), o.n_ff);
+    try w.addU32(key(&kb, o.arch, "attention.head_count"), o.n_head);
+    try w.addU32(key(&kb, o.arch, "attention.head_count_kv"), o.n_head_kv);
+    try w.addU32(key(&kb, o.arch, "attention.key_length"), o.head_dim);
+    try w.addU32(key(&kb, o.arch, "attention.value_length"), o.head_dim);
+    try w.addF32(key(&kb, o.arch, "attention.layer_norm_rms_epsilon"), 1e-5);
+    try w.addU32(key(&kb, o.arch, "rope.dimension_count"), if (o.rope_dims == 0) o.head_dim else o.rope_dims);
+    try w.addF32(key(&kb, o.arch, "rope.freq_base"), o.rope_base);
+    if (o.sliding_window != 0) try w.addU32(key(&kb, o.arch, "attention.sliding_window"), o.sliding_window);
     if (o.rope_linear_factor != 1) {
-        try w.addString("llama.rope.scaling.type", "linear");
-        try w.addF32("llama.rope.scaling.factor", o.rope_linear_factor);
+        try w.addString(key(&kb, o.arch, "rope.scaling.type"), "linear");
+        try w.addF32(key(&kb, o.arch, "rope.scaling.factor"), o.rope_linear_factor);
+    }
+    const n_ff_exp = if (o.n_ff_exp == 0) o.n_ff else o.n_ff_exp;
+    const n_ff_shexp = if (o.n_ff_shexp == 0) n_ff_exp * o.n_expert_shared else o.n_ff_shexp;
+    if (o.n_expert > 0) {
+        try w.addU32(key(&kb, o.arch, "expert_count"), o.n_expert);
+        try w.addU32(key(&kb, o.arch, "expert_used_count"), o.n_expert_used);
+        if (o.n_ff_exp != 0) try w.addU32(key(&kb, o.arch, "expert_feed_forward_length"), o.n_ff_exp);
+        if (o.n_expert_shared > 0) {
+            try w.addU32(key(&kb, o.arch, "expert_shared_count"), o.n_expert_shared);
+            if (o.n_ff_shexp != 0) try w.addU32(key(&kb, o.arch, "expert_shared_feed_forward_length"), o.n_ff_shexp);
+        }
+        if (o.n_dense_leading > 0) try w.addU32(key(&kb, o.arch, "leading_dense_block_count"), o.n_dense_leading);
+        if (o.expert_weights_norm) |v| try w.addBool(key(&kb, o.arch, "expert_weights_norm"), v);
+        if (o.expert_weights_scale != 1) try w.addF32(key(&kb, o.arch, "expert_weights_scale"), o.expert_weights_scale);
     }
 
     var prng = std.Random.DefaultPrng.init(o.seed);
@@ -69,10 +107,33 @@ pub fn tinyLlama(gpa: Allocator, o: Options) ![]u8 {
         try m.layerMatrix(l, "attn_k", o.n_embd, kv_dim);
         try m.layerMatrix(l, "attn_v", o.n_embd, kv_dim);
         try m.layerMatrix(l, "attn_output", q_dim, o.n_embd);
+        switch (arch.qk_norm) {
+            .none => {},
+            .full_width => {
+                try m.layerNorm(l, "attn_q_norm", q_dim);
+                try m.layerNorm(l, "attn_k_norm", kv_dim);
+            },
+            .per_head => {
+                try m.layerNorm(l, "attn_q_norm", o.head_dim);
+                try m.layerNorm(l, "attn_k_norm", o.head_dim);
+            },
+        }
         try m.layerNorm(l, "ffn_norm", o.n_embd);
-        try m.layerMatrix(l, "ffn_gate", o.n_embd, o.n_ff);
-        try m.layerMatrix(l, "ffn_up", o.n_embd, o.n_ff);
-        try m.layerMatrix(l, "ffn_down", o.n_ff, o.n_embd);
+        if (o.n_expert > 0 and l >= o.n_dense_leading) {
+            try m.layerTensor(l, "ffn_gate_inp", .f32, &.{ o.n_embd, o.n_expert }, 1 / @sqrt(@as(f32, @floatFromInt(o.n_embd))));
+            try m.layerExperts(l, "ffn_gate_exps", o.n_embd, n_ff_exp, o.n_expert);
+            try m.layerExperts(l, "ffn_up_exps", o.n_embd, n_ff_exp, o.n_expert);
+            try m.layerExperts(l, "ffn_down_exps", n_ff_exp, o.n_embd, o.n_expert);
+            if (o.n_expert_shared > 0) {
+                try m.layerMatrix(l, "ffn_gate_shexp", o.n_embd, n_ff_shexp);
+                try m.layerMatrix(l, "ffn_up_shexp", o.n_embd, n_ff_shexp);
+                try m.layerMatrix(l, "ffn_down_shexp", n_ff_shexp, o.n_embd);
+            }
+        } else {
+            try m.layerMatrix(l, "ffn_gate", o.n_embd, o.n_ff);
+            try m.layerMatrix(l, "ffn_up", o.n_embd, o.n_ff);
+            try m.layerMatrix(l, "ffn_down", o.n_ff, o.n_embd);
+        }
     }
     return w.finish();
 }
@@ -143,6 +204,17 @@ const Maker = struct {
         try m.matrix(layerName(&buf, l, part), n_in, n_out, 1 / @sqrt(@as(f32, @floatFromInt(n_in))));
     }
 
+    /// `n_expert` matrices of `[n_in, n_out]`, stacked into one 3-D tensor.
+    fn layerExperts(m: *Maker, l: usize, part: []const u8, n_in: u32, n_out: u32, n_expert: u32) !void {
+        try m.layerTensor(l, part, m.dtype, &.{ n_in, n_out, n_expert }, 1 / @sqrt(@as(f32, @floatFromInt(n_in))));
+    }
+
+    /// A tensor of any shape whose rows are `dims[0]` long, of type `dtype`.
+    fn layerTensor(m: *Maker, l: usize, part: []const u8, dtype: DType, dims: []const u32, std_dev: f32) !void {
+        var buf: [64]u8 = undefined;
+        try m.rows(layerName(&buf, l, part), dtype, dims, std_dev);
+    }
+
     /// Norm weights are near one so they neither silence nor blow up the stream.
     fn norm(m: *Maker, name: []const u8, n: u32) !void {
         const vals = try m.gpa.alloc(f32, n);
@@ -153,13 +225,23 @@ const Maker = struct {
 
     /// `[n_in, n_out]`: one encoded row of `n_in` values per output.
     fn matrix(m: *Maker, name: []const u8, n_in: u32, n_out: u32, std_dev: f32) !void {
-        const row_bytes = m.dtype.rowBytes(n_in);
-        try m.scratch.resize(m.gpa, row_bytes * n_out + 64);
+        try m.rows(name, m.dtype, &.{ n_in, n_out }, std_dev);
+    }
+
+    /// A tensor of `dims` (the first is a row's length) with random rows of `dtype`.
+    fn rows(m: *Maker, name: []const u8, dtype: DType, dims: []const u32, std_dev: f32) !void {
+        const n_in = dims[0];
+        var n_rows: usize = 1;
+        for (dims[1..]) |d| n_rows *= d;
+        const row_bytes = dtype.rowBytes(n_in);
+        try m.scratch.resize(m.gpa, row_bytes * n_rows + 64);
         // Rows must be aligned for the f32/f16 encoders.
         const base = std.mem.alignForward(usize, @intFromPtr(m.scratch.items.ptr), 64) - @intFromPtr(m.scratch.items.ptr);
-        const bytes = m.scratch.items[base..][0 .. row_bytes * n_out];
-        for (0..n_out) |r| fillRow(m.dtype, m.rng, std_dev, bytes[r * row_bytes ..][0..row_bytes], n_in);
-        try m.w.addTensor(name, m.dtype.ggml(), &.{ n_in, n_out }, bytes);
+        const bytes = m.scratch.items[base..][0 .. row_bytes * n_rows];
+        for (0..n_rows) |r| fillRow(dtype, m.rng, std_dev, bytes[r * row_bytes ..][0..row_bytes], n_in);
+        var ne: [4]u64 = undefined;
+        for (dims, 0..) |d, i| ne[i] = d;
+        try m.w.addTensor(name, dtype.ggml(), ne[0..dims.len], bytes);
     }
 };
 
@@ -257,4 +339,64 @@ test "the K-quant fixture has one tensor per weight with the block size" {
         try std.testing.expectEqual(@as(u64, 256), wq.ne[0]);
         try std.testing.expectEqual(@as(u64, 256), wq.ne[1]);
     }
+}
+
+test "the mixture-of-experts fixture stacks the experts of a layer into one tensor" {
+    const gpa = std.testing.allocator;
+    const bytes = try tinyLlama(gpa, .{ .arch = "olmoe", .n_expert = 6, .n_expert_used = 2, .n_ff_exp = 32, .dtype = .q8_0 });
+    defer gpa.free(bytes);
+    var f = try gguf.File.parse(gpa, bytes);
+    defer f.close(std.testing.io);
+    // token_embd and output_norm; per layer the attention norm, q, k, v, output, q and k norms, the feed-forward norm,
+    // the router and the three stacked expert matrices.
+    try std.testing.expectEqual(@as(usize, 2 + 2 * 12), f.tensors.len);
+    const gate = f.tensor("blk.1.ffn_gate_exps.weight").?;
+    try std.testing.expectEqual(DType.q8_0.ggml(), gate.type);
+    try std.testing.expectEqualSlices(u64, &.{ 64, 32, 6, 1 }, &gate.ne);
+    try std.testing.expectEqualSlices(u64, &.{ 32, 64, 6, 1 }, &f.tensor("blk.1.ffn_down_exps.weight").?.ne);
+    // The router is f32 whatever the type of the matrices, as in the files of llama.cpp.
+    const router = f.tensor("blk.0.ffn_gate_inp.weight").?;
+    try std.testing.expectEqual(DType.f32.ggml(), router.type);
+    try std.testing.expectEqualSlices(u64, &.{ 64, 6, 1, 1 }, &router.ne);
+    // OLMoE normalizes q and k over their whole width, and its layers have no dense feed-forward block.
+    try std.testing.expectEqual(@as(u64, 4 * 24), f.tensor("blk.0.attn_q_norm.weight").?.ne[0]);
+    try std.testing.expectEqual(@as(u64, 2 * 24), f.tensor("blk.0.attn_k_norm.weight").?.ne[0]);
+    try std.testing.expect(f.tensor("blk.0.ffn_gate.weight") == null);
+    try std.testing.expectEqual(@as(u32, 6), f.getInt(u32, "olmoe.expert_count").?);
+    try std.testing.expectEqual(@as(u32, 2), f.getInt(u32, "olmoe.expert_used_count").?);
+    try std.testing.expectEqual(@as(u32, 32), f.getInt(u32, "olmoe.expert_feed_forward_length").?);
+    try std.testing.expect(f.get("olmoe.expert_weights_norm") == null);
+}
+
+test "the fixture can have shared experts, dense leading layers, and a per-head qk-norm" {
+    const gpa = std.testing.allocator;
+    const bytes = try tinyLlama(gpa, .{
+        .arch = "qwen3moe",
+        .n_layer = 3,
+        .n_dense_leading = 1,
+        .n_expert = 4,
+        .n_expert_used = 2,
+        .n_ff_exp = 32,
+        .n_expert_shared = 2,
+        .expert_weights_norm = false,
+        .expert_weights_scale = 2.5,
+    });
+    defer gpa.free(bytes);
+    var f = try gguf.File.parse(gpa, bytes);
+    defer f.close(std.testing.io);
+    try std.testing.expect(f.tensor("blk.0.ffn_gate.weight") != null);
+    try std.testing.expect(f.tensor("blk.0.ffn_gate_exps.weight") == null);
+    try std.testing.expect(f.tensor("blk.2.ffn_gate_exps.weight") != null);
+    try std.testing.expect(f.tensor("blk.2.ffn_gate.weight") == null);
+    // Two shared experts of an expert's width make one block of twice that width.
+    try std.testing.expectEqualSlices(u64, &.{ 64, 64, 1, 1 }, &f.tensor("blk.1.ffn_gate_shexp.weight").?.ne);
+    try std.testing.expectEqualSlices(u64, &.{ 64, 64, 1, 1 }, &f.tensor("blk.1.ffn_down_shexp.weight").?.ne);
+    try std.testing.expect(f.tensor("blk.0.ffn_gate_shexp.weight") == null);
+    // Qwen3 normalizes each head with one weight of the head's width.
+    try std.testing.expectEqual(@as(u64, 24), f.tensor("blk.0.attn_q_norm.weight").?.ne[0]);
+    try std.testing.expectEqual(@as(u64, 24), f.tensor("blk.0.attn_k_norm.weight").?.ne[0]);
+    try std.testing.expectEqual(@as(u32, 1), f.getInt(u32, "qwen3moe.leading_dense_block_count").?);
+    try std.testing.expectEqual(@as(u32, 2), f.getInt(u32, "qwen3moe.expert_shared_count").?);
+    try std.testing.expectEqual(false, f.getBool("qwen3moe.expert_weights_norm").?);
+    try std.testing.expectEqual(@as(f32, 2.5), f.getFloat("qwen3moe.expert_weights_scale").?);
 }
