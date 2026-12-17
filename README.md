@@ -1,8 +1,8 @@
 # uselessinfer
 
 A single-binary, zero-dependency LLM inference engine written in Zig 0.16. It loads [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)
-models and generates text on the CPU with SIMD and a thread pool; a Metal backend, MoE models and several
-KV-cache strategies are on the roadmap. The code favors being small and easy to extend over being clever: four extension seams (`Backend`,
+models and generates text on the CPU with SIMD and a thread pool, serving several requests at once from a paged KV
+cache; a Metal backend, MoE models, a prefix cache and an HTTP server are on the roadmap. The code favors being small and easy to extend over being clever: four extension seams (`Backend`,
 `Arch`, `Quant`, `KVSpec`) and plain structs everywhere else.
 
 ## Status
@@ -12,7 +12,7 @@ KV-cache strategies are on the roadmap. The code favors being small and easy to 
 | M0 | Scaffolding, CI, license | done |
 | M1 | GGUF reader, scalar CPU backend, llama architecture, tokenizer, `run` | done |
 | M2 | CPU performance: SIMD, threads, integer dot products, K-quants, `bench` | done |
-| M3 | Engine core and KV-cache options | planned |
+| M3 | Engine core and KV-cache options: continuous batching, paged KV cache, sampler, `--parallel` | done |
 | M4 | Metal backend | planned |
 | M5 | MoE models | planned |
 | M6 | Prefix cache, tiered KV, HTTP server | planned |
@@ -29,6 +29,8 @@ zig-out/bin/uselessinfer run -m model.gguf -p "The capital of France is" -n 32 -
 zig-out/bin/uselessinfer run -m model.gguf -p "Why is the sky blue?" --chat   # instruct models that use ChatML
 zig-out/bin/uselessinfer tokenize -m model.gguf -p "Hello, world"             # token ids, like llama-tokenize
 zig-out/bin/uselessinfer bench -m model.gguf -p 512 -n 128 -r 3 -t 8          # pp / tg throughput
+zig-out/bin/uselessinfer run -m model.gguf -p "Once upon a time" --parallel 8   # 8 requests at once, one batch per step
+zig-out/bin/uselessinfer bench -m model.gguf -n 128 --parallel 8 --kv-dtype-k q8_0 --kv-dtype-v q8_0   # aggregate t/s
 ```
 
 What works today: llama-architecture models with a byte-level BPE tokenizer and F32, F16, BF16, Q8_0, Q4_0, Q4_K,
@@ -38,6 +40,11 @@ SmolLM2-135M Q8_0 runs at about 1758 tokens/s prompt processing and 340 tokens/s
 1750 / 280). The same model in Q4_0 and Q6_K reproduces llama.cpp's greedy continuation on the quantized file itself;
 the tokenizer agrees with `llama-tokenize` on thousands of generated prompts per vocabulary. See
 `tools/compare_generate.py` and the "As built" section of M2 in `docs/plans/initiative.md` for the oracle details.
+
+The engine (M3) schedules requests under a per-step token budget (running ones first, long prompts in chunks, preemption
+by recompute when the cache is full) over a paged or contiguous KV cache whose K and V types (f32, f16, bf16, q8_0,
+q4_0) and attention window are options; a request gives the same tokens and logits, bit for bit, alone or among others.
+With 8 concurrent requests SmolLM2-135M Q8_0 reaches about 990 tokens/s aggregate, 3.1x a single request.
 
 Not yet: SentencePiece tokenizers (Llama 2, Mistral), chat formats other than ChatML, other architectures (MoE models
 are M5), and the Metal backend.

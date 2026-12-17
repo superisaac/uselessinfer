@@ -28,6 +28,49 @@ pub fn roundTripQ8_0(x: []f32) void {
     }
 }
 
+/// What a Q4_0 KV cache returns for a row: blocks of 32 values, scale `max / -8` (stored as f16) where `max` is the
+/// signed element of largest magnitude, quant `min(15, trunc(x / d + 8.5))`, decoded as `(q - 8) * d`. Written out here
+/// from the format definition, independently of the engine's encoder.
+pub fn roundTripQ4_0(x: []f32) void {
+    std.debug.assert(x.len % 32 == 0);
+    var b: usize = 0;
+    while (b < x.len) : (b += 32) {
+        const block = x[b..][0..32];
+        var amax: f32 = 0;
+        var max: f32 = 0;
+        for (block) |v| {
+            if (amax < @abs(v)) {
+                amax = @abs(v);
+                max = v;
+            }
+        }
+        const d = max / -8;
+        const id: f32 = if (d != 0) 1 / d else 0;
+        const stored: f32 = @as(f16, @floatCast(d));
+        for (block) |*v| v.* = (@min(@trunc(v.* * id + 8.5), 15) - 8) * stored;
+    }
+}
+
+/// The element types of a KV cache.
+pub const CacheType = enum { f32, f16, bf16, q8_0, q4_0 };
+
+/// Round rows of `row_len` values to what a cache of type `t` holds, so that an oracle sees what the kernels read.
+/// The quantized types use the independent round-trip oracles above.
+pub fn roundToCache(t: CacheType, data: []f32, row_len: usize) void {
+    switch (t) {
+        .f32 => {},
+        .f16 => for (data) |*x| {
+            x.* = @as(f16, @floatCast(x.*));
+        },
+        .bf16 => for (data) |*x| {
+            const bits: u32 = @bitCast(x.*);
+            x.* = @bitCast((bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000); // nearest even; finite values only
+        },
+        .q8_0 => for (0..data.len / row_len) |r| roundTripQ8_0(data[r * row_len ..][0..row_len]),
+        .q4_0 => for (0..data.len / row_len) |r| roundTripQ4_0(data[r * row_len ..][0..row_len]),
+    }
+}
+
 /// What a K-quant weight matmul sees as its input: the activations quantized to Q8_K (llama.cpp's scaling:
 /// the signed maximum maps to -128, `d = -max / 128`, round half away from zero) and decoded again.
 pub fn roundTripQ8_K(x: []f32) void {
@@ -123,6 +166,27 @@ pub fn attention(gpa: std.mem.Allocator, out: []f32, q: []const f32, k: []const 
             out[h * a.dv + d] = @floatCast(acc / sum);
         }
     }
+}
+
+test "q4_0 round trip oracle on a hand-checked block" {
+    var x: [32]f32 = @splat(0);
+    // The largest magnitude is -4, so d = 0.5; x / d + 8.5 = 8.5 + 2 * x truncates to the quant.
+    x[0] = -4; // quant 0 (the end that lands on the grid)
+    x[1] = 3.6; // 7.2 + 8.5 = 15.7 -> 15
+    x[2] = 4; // 8 + 8.5 = 16.5 -> saturates at 15, decodes to 3.5
+    x[3] = 0.74; // 1.48 + 8.5 = 9.98 -> 9, decodes to 0.5
+    x[4] = -0.26; // -0.52 + 8.5 = 7.98 -> 7, decodes to -0.5
+    var y = x;
+    roundTripQ4_0(&y);
+    try std.testing.expectEqual(@as(f32, -4), y[0]);
+    try std.testing.expectEqual(@as(f32, 3.5), y[1]);
+    try std.testing.expectEqual(@as(f32, 3.5), y[2]);
+    try std.testing.expectEqual(@as(f32, 0.5), y[3]);
+    try std.testing.expectEqual(@as(f32, -0.5), y[4]);
+    try std.testing.expectEqual(@as(f32, 0), y[9]); // a zero is quant 8
+    var zeros: [32]f32 = @splat(0);
+    roundTripQ4_0(&zeros);
+    for (zeros) |v| try std.testing.expectEqual(@as(f32, 0), v);
 }
 
 test "q8_0 round trip oracle on a hand-checked block" {

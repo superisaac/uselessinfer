@@ -4,6 +4,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const gguf = @import("../gguf/gguf.zig");
 const quant = @import("../quant/formats.zig");
+const backend = @import("../backend/backend.zig");
+const cpu = @import("../backend/cpu/cpu.zig");
+const Diag = @import("../core/diag.zig").Diag;
 const DType = @import("../core/dtype.zig").DType;
 
 pub const Options = struct {
@@ -25,6 +28,8 @@ pub const Options = struct {
     dtype: DType = .f32,
     /// Give the model its own `output.weight` instead of tying it to the embedding.
     untied: bool = false,
+    /// Written as `llama.attention.sliding_window` when not 0 (whether any layer slides is up to the `Arch`).
+    sliding_window: u32 = 0,
     seed: u64 = 1,
 };
 
@@ -43,6 +48,7 @@ pub fn tinyLlama(gpa: Allocator, o: Options) ![]u8 {
     try w.addF32("llama.attention.layer_norm_rms_epsilon", 1e-5);
     try w.addU32("llama.rope.dimension_count", if (o.rope_dims == 0) o.head_dim else o.rope_dims);
     try w.addF32("llama.rope.freq_base", o.rope_base);
+    if (o.sliding_window != 0) try w.addU32("llama.attention.sliding_window", o.sliding_window);
     if (o.rope_linear_factor != 1) {
         try w.addString("llama.rope.scaling.type", "linear");
         try w.addF32("llama.rope.scaling.factor", o.rope_linear_factor);
@@ -70,6 +76,41 @@ pub fn tinyLlama(gpa: Allocator, o: Options) ![]u8 {
     }
     return w.finish();
 }
+
+/// A generated model loaded on a CPU backend, with everything it needs to stay alive in one place (for tests).
+pub const Loaded = struct {
+    gpa: Allocator,
+    bytes: []u8,
+    file: gguf.File,
+    be: backend.Backend,
+    model: @import("model.zig").Model,
+
+    pub fn init(gpa: Allocator, opts: Options, cpu_opts: cpu.Options) !*Loaded {
+        const l = try gpa.create(Loaded);
+        errdefer gpa.destroy(l);
+        l.gpa = gpa;
+        l.bytes = try tinyLlama(gpa, opts);
+        errdefer gpa.free(l.bytes);
+        l.file = try gguf.File.parse(gpa, l.bytes);
+        errdefer l.file.close(std.testing.io);
+        l.be = try cpu.createWith(gpa, std.testing.io, cpu_opts);
+        errdefer l.be.deinit();
+        var diag: Diag = .{};
+        l.model = @TypeOf(l.model).load(gpa, l.be, &l.file, &diag) catch |err| {
+            std.debug.print("load failed: {s}\n", .{diag.text()});
+            return err;
+        };
+        return l;
+    }
+
+    pub fn deinit(l: *Loaded) void {
+        l.model.deinit();
+        l.be.deinit();
+        l.file.close(std.testing.io);
+        l.gpa.free(l.bytes);
+        l.gpa.destroy(l);
+    }
+};
 
 const Maker = struct {
     w: *gguf.Writer,

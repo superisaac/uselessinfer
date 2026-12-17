@@ -1,16 +1,17 @@
-//! Runs a model over one sequence: builds each step's batch, records the forward pass, executes it
-//! on the backend and returns the logits of the last token. Long inputs are processed in chunks.
-//! (The multi-sequence scheduler arrives with M3; this is the single-stream case.)
+//! The single-stream API: one sequence in a contiguous cache, evaluated chunk by chunk, returning the logits of the last
+//! token. It is the simplest way to run a model (the `bench` command and the oracle of the engine tests use it): a
+//! one-sequence `Manager` and an `Executor`, with no scheduling in between.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const backend = @import("../backend/backend.zig");
-const tensor = @import("../core/tensor.zig");
 const decoder = @import("../model/decoder.zig");
+const kv_manager = @import("../kv/manager.zig");
+const kv_spec = @import("../kv/spec.zig");
 const kv_store = @import("../kv/store.zig");
+const DType = @import("../core/dtype.zig").DType;
+const executor = @import("executor.zig");
 
 const Backend = backend.Backend;
-const Cmd = backend.Cmd;
-const Workspace = tensor.Workspace;
 
 pub const Error = error{
     /// The sequence would grow beyond the context size.
@@ -19,27 +20,28 @@ pub const Error = error{
     /// A token id is not in the vocabulary.
     TokenOutOfRange,
     InvalidArgument,
-} || Allocator.Error || backend.Error || error{WorkspaceFull};
+} || executor.Error || kv_spec.Error;
 
 pub const Options = struct {
     /// Most tokens the sequence may hold.
     n_ctx: u32,
     /// Most tokens evaluated per step; longer inputs are split.
     max_batch: u32 = 512,
+    /// Element types of the cache.
+    dtype_k: DType = .f16,
+    dtype_v: DType = .f16,
+    /// Attend to at most this many recent tokens in every layer (0: what the model says).
+    window: u32 = 0,
 };
 
 pub const Runner = struct {
     gpa: Allocator,
-    be: Backend,
     dec: decoder.Decoder,
+    plan: kv_spec.Plan,
     store: kv_store.Store,
-    /// On the heap: tensors point at `ws.buf`.
-    ws: *Workspace,
-    cmd: Cmd,
-    /// Logits of the last evaluated token.
-    logits: []f32,
-    /// Host staging for the per-token inputs (tokens, positions, slots).
-    staging: []i32,
+    mgr: kv_manager.Manager,
+    exec: executor.Executor,
+    seq: kv_manager.SeqId,
     n_ctx: u32,
     max_batch: u32,
     /// Tokens already in the sequence.
@@ -47,45 +49,51 @@ pub const Runner = struct {
 
     pub fn init(gpa: Allocator, be: Backend, dec: decoder.Decoder, o: Options) Error!Runner {
         if (o.n_ctx == 0 or o.max_batch == 0 or o.n_ctx > std.math.maxInt(i32)) return error.InvalidArgument;
-        const hp = dec.hp;
         const max_batch = @min(o.max_batch, o.n_ctx);
-        var store = try kv_store.Store.init(gpa, be, .{
-            .n_layer = hp.n_layer,
-            .n_kv_heads = hp.n_head_kv,
-            .dk = hp.head_dim,
-            .dv = hp.head_dim_v,
-            .n_slots = o.n_ctx,
-            .block_size = o.n_ctx, // contiguous: one block holds the whole sequence
-        });
+        const specs = try gpa.alloc(kv_spec.KVSpec, dec.hp.n_layer);
+        defer gpa.free(specs);
+        dec.kvSpecs(specs);
+        // One block per group holds the whole context: the contiguous layout with a single sequence.
+        var plan = try kv_spec.plan(gpa, specs, .{
+            .layout = .contiguous,
+            .dtype_k = o.dtype_k,
+            .dtype_v = o.dtype_v,
+            .window = o.window,
+            .budget = .{ .n_blocks = 1 },
+        }, .{ .max_num_seqs = 1, .max_model_len = o.n_ctx, .max_num_batched_tokens = max_batch }, 0);
+        errdefer plan.deinit();
+        var store = try kv_store.Store.init(gpa, be, &plan);
         errdefer store.deinit();
-        const ws = try gpa.create(Workspace);
-        errdefer gpa.destroy(ws);
-        ws.* = .{ .buf = try be.alloc(dec.workspaceBytes(max_batch, 1, 1, 1), .activations) };
-        errdefer be.free(ws.buf);
-        const logits = try gpa.alloc(f32, dec.w.n_vocab);
-        errdefer gpa.free(logits);
-        const staging = try gpa.alloc(i32, 3 * @as(usize, max_batch));
+        const cfgs = try gpa.alloc(kv_manager.GroupConfig, plan.groups.len);
+        defer gpa.free(cfgs);
+        for (cfgs, plan.groups) |*c, g| c.* = .{ .block_size = g.block_size, .n_blocks = g.n_blocks, .window = g.spec.window(), .table_len = g.table_len };
+        var mgr = try kv_manager.Manager.init(gpa, cfgs, 1);
+        errdefer mgr.deinit();
+        const seq = mgr.open().?;
+        mgr.grow(seq, o.n_ctx) catch unreachable; // the plan gave every group one block per sequence
+        var exec = try executor.Executor.init(gpa, be, dec, .{ .layers = store.layers, .layer_group = plan.layer_group }, &plan, .{
+            .max_tokens = max_batch,
+            .max_seqs = 1,
+        });
+        errdefer exec.deinit();
         return .{
             .gpa = gpa,
-            .be = be,
             .dec = dec,
+            .plan = plan,
             .store = store,
-            .ws = ws,
-            .cmd = Cmd.init(gpa),
-            .logits = logits,
-            .staging = staging,
+            .mgr = mgr,
+            .exec = exec,
+            .seq = seq,
             .n_ctx = o.n_ctx,
             .max_batch = max_batch,
         };
     }
 
     pub fn deinit(r: *Runner) void {
-        r.gpa.free(r.staging);
-        r.gpa.free(r.logits);
-        r.cmd.deinit();
-        r.be.free(r.ws.buf);
-        r.gpa.destroy(r.ws);
+        r.exec.deinit();
+        r.mgr.deinit();
         r.store.deinit();
+        r.plan.deinit();
         r.* = undefined;
     }
 
@@ -101,46 +109,20 @@ pub const Runner = struct {
         if (tokens.len > r.n_ctx - r.n_past) return error.ContextFull;
         for (tokens) |t| if (t >= r.dec.w.n_vocab) return error.TokenOutOfRange;
         var done: usize = 0;
+        var logits: []const f32 = &.{};
         while (done < tokens.len) {
             const n = @min(tokens.len - done, r.max_batch);
-            try r.step(tokens[done..][0..n], done + n == tokens.len);
+            const last = done + n == tokens.len;
+            logits = try r.exec.run(&r.mgr, &.{.{
+                .seq = r.seq,
+                .tokens = tokens[done..][0..n],
+                .pos0 = r.n_past,
+                .want_logits = last,
+            }});
+            r.n_past += @intCast(n);
             done += n;
         }
-        return r.logits;
-    }
-
-    fn step(r: *Runner, tokens: []const u32, want_logits: bool) Error!void {
-        const n: u32 = @intCast(tokens.len);
-        const n_logits: u32 = @intFromBool(want_logits);
-        r.ws.reset();
-        r.cmd.reset();
-        const b = try decoder.Batch.alloc(r.ws, n, 1, 1, n_logits);
-        const a = try decoder.Activations.alloc(r.ws, r.dec.hp, r.dec.w.n_vocab, n, n_logits);
-
-        const ids = r.staging[0..n];
-        const pos = r.staging[n..][0..n];
-        for (tokens, ids, pos, 0..) |t, *id, *p, i| {
-            id.* = @intCast(t);
-            p.* = @intCast(r.n_past + i);
-        }
-        // A contiguous cache stores position p in slot p.
-        try r.upload(b.tokens, ids);
-        try r.upload(b.pos, pos);
-        try r.upload(b.slots, pos);
-        try r.upload(b.meta.q_start, &.{ 0, @as(i32, @intCast(n)) });
-        try r.upload(b.meta.ctx_len, &.{@as(i32, @intCast(r.n_past + n))});
-        try r.upload(b.meta.block_table, &.{0});
-        if (want_logits) try r.upload(b.logits_idx, &.{@as(i32, @intCast(n - 1))});
-
-        try r.dec.forward(&r.cmd, a, r.store.layers, b);
-        try r.be.submit(r.cmd.slice());
-        try r.be.sync();
-        if (want_logits) try r.be.downloadTensor(a.logits, std.mem.sliceAsBytes(r.logits));
-        r.n_past += n;
-    }
-
-    fn upload(r: *Runner, t: backend.Tensor, values: []const i32) Error!void {
-        try r.be.uploadTensor(t, std.mem.sliceAsBytes(values));
+        return logits;
     }
 };
 
@@ -208,4 +190,19 @@ test "input errors" {
     _ = try r.eval(&.{ 1, 2, 3 }); // exactly full
     try testing.expectError(error.ContextFull, r.eval(&.{1}));
     try testing.expectError(error.InvalidArgument, Runner.init(testing.allocator, be, m.decoder(), .{ .n_ctx = 0 }));
+}
+
+test "a quantized cache that does not fit the head size is refused" {
+    const bytes = try model.fixture.tinyLlama(testing.allocator, .{}); // head size 24: not a multiple of 32
+    defer testing.allocator.free(bytes);
+    var f = try gguf.File.parse(testing.allocator, bytes);
+    defer f.close(testing.io);
+    const be = try cpu.create(testing.allocator);
+    defer be.deinit();
+    var diag: Diag = .{};
+    var m = try model.Model.load(testing.allocator, be, &f, &diag);
+    defer m.deinit();
+    try testing.expectError(error.BadHeadSize, Runner.init(testing.allocator, be, m.decoder(), .{ .n_ctx = 8, .dtype_k = .q8_0 }));
+    var ok = try Runner.init(testing.allocator, be, m.decoder(), .{ .n_ctx = 8, .dtype_k = .bf16, .dtype_v = .f32 });
+    ok.deinit();
 }

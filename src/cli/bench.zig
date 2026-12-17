@@ -1,6 +1,9 @@
 //! The `bench` command: prompt-processing and generation throughput, measured the way llama-bench does it
 //! (one batch of random tokens for pp, single-token steps from an empty cache for tg), so that the numbers can
 //! be compared with `llama-bench -p 512 -n 128`. The `--min-*` options turn it into a regression check.
+//!
+//! `--parallel n` measures the engine instead of the single-stream runner: n requests at once (prompt tests of n prompts of
+//! `-p` tokens, generation tests of n requests that each generate `-n` tokens), reported as aggregate tokens per second.
 const std = @import("std");
 const lib = @import("uselessinfer");
 const args_util = @import("args.zig");
@@ -18,9 +21,11 @@ pub const usage =
     \\  -b, --batch-size <n>      prompt tokens evaluated per step (default 512)
     \\  -t, --threads <n>         threads (default: the performance cores of this machine)
     \\      --simd <on|off>       vector kernels (default on)
+    \\      --parallel <n>        measure the engine with n requests at once (default: the single-stream runner)
     \\      --profile             print the time spent in each kind of op (of the last repetition)
     \\      --min-pp <t/s>        exit with status 1 when the prompt-processing mean is lower
     \\      --min-tg <t/s>        the same for generation
+++ args_util.KvOptions.usage ++
     \\  -h, --help                show this help
     \\
 ;
@@ -33,9 +38,12 @@ const Options = struct {
     batch: u32 = 512,
     threads: u32 = 0,
     simd: bool = true,
+    /// 0: the single-stream runner; otherwise the engine with this many requests at once.
+    parallel: u32 = 0,
     profile: bool = false,
     min_pp: ?f32 = null,
     min_tg: ?f32 = null,
+    kv: args_util.KvOptions = .{},
 };
 
 fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
@@ -59,16 +67,21 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.threads = a.int(u32, arg);
         } else if (args_util.is(arg, "", "--simd")) {
             o.simd = a.onOff(arg);
+        } else if (args_util.is(arg, "", "--parallel")) {
+            o.parallel = a.int(u32, arg);
+            if (o.parallel == 0) fail("bench: --parallel must be at least 1 (leave it out for the single-stream runner)", .{});
         } else if (args_util.is(arg, "", "--profile")) {
             o.profile = true;
         } else if (args_util.is(arg, "", "--min-pp")) {
             o.min_pp = a.float(arg);
         } else if (args_util.is(arg, "", "--min-tg")) {
             o.min_tg = a.float(arg);
-        } else {
+        } else if (!o.kv.parse(&a, arg)) {
             fail("bench: unknown option '{s}' (try bench --help)", .{arg});
         }
     }
+    if (o.parallel == 0 and (o.kv.layout != null or o.kv.blocks != null or o.kv.block_size != 16))
+        fail("bench: --kv-layout, --kv-blocks and --kv-block-size need --parallel (the runner has one contiguous cache)", .{});
     if (o.model == null) fail("bench: -m <model.gguf> is required", .{});
     if (o.n_prompt == 0 and o.n_gen == 0) fail("bench: nothing to measure (-p and -n are both 0)", .{});
     if (o.reps == 0) fail("bench: --repetitions must be at least 1", .{});
@@ -114,6 +127,60 @@ fn printProfile(be: lib.backend.Backend, test_name: []const u8, total: f64) void
     std.debug.print("  {s:<10} {d:>8.1} ms {d:>5.1}%\n", .{ "(outside)", (total - in_ops) * 1e3, (total - in_ops) / total * 100 });
 }
 
+const Test = enum { pp, tg };
+
+/// What runs the tests: the single-stream runner, or the engine with `parallel` requests.
+const Bench = struct {
+    io: std.Io,
+    be: lib.backend.Backend,
+    o: Options,
+    /// Random token ids, as llama-bench uses; the cost of a step does not depend on which ones.
+    ids: []const u32,
+    runner: ?lib.engine.Runner = null,
+    eng: ?*lib.engine.Engine = null,
+
+    /// Requests that run at once.
+    fn streams(b: Bench) u32 {
+        return @max(b.o.parallel, 1);
+    }
+
+    /// One run of a test from an empty cache; the seconds it took.
+    fn once(b: *Bench, which: Test) !f64 {
+        const o = b.o;
+        if (b.eng) |e| {
+            // pp: prompts of n_prompt tokens that ask for one token. tg: a one-token prompt that asks for n_gen tokens.
+            const prompt = if (which == .pp) b.ids[0..o.n_prompt] else b.ids[0..1];
+            const max_tokens: u32 = if (which == .pp) 1 else o.n_gen;
+            for (0..o.parallel) |_| _ = try e.add(prompt, .{ .max_tokens = max_tokens });
+            const t0 = std.Io.Timestamp.now(b.io, .awake);
+            while (e.hasWork()) try e.step();
+            return seconds(t0.durationTo(std.Io.Timestamp.now(b.io, .awake)));
+        }
+        const r = &b.runner.?;
+        r.reset();
+        const t0 = std.Io.Timestamp.now(b.io, .awake);
+        if (which == .pp) {
+            _ = try r.eval(b.ids[0..o.n_prompt]);
+        } else {
+            for (0..o.n_gen) |i| _ = try r.eval(b.ids[i..][0..1]);
+        }
+        return seconds(t0.durationTo(std.Io.Timestamp.now(b.io, .awake)));
+    }
+
+    /// Repeat a test and give the throughput over the requests together.
+    fn measure(b: *Bench, which: Test, rates: []f64) Stat {
+        const n = if (which == .pp) b.o.n_prompt else b.o.n_gen;
+        for (rates, 1..) |*rate, rep| {
+            if (lib.cpu.profile(b.be)) |prof| prof.reset();
+            const elapsed = b.once(which) catch |err| fail("evaluation failed: {t}", .{err});
+            rate.* = @as(f64, @floatFromInt(n)) * @as(f64, @floatFromInt(b.streams())) / elapsed;
+            std.debug.print("{t}{d} run {d}/{d}: {d:.2} t/s\n", .{ which, n, rep, b.o.reps, rate.* });
+            if (rep == b.o.reps) printProfile(b.be, @tagName(which), elapsed);
+        }
+        return Stat.of(rates);
+    }
+};
+
 pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const u8) !void {
     const o = parse(argv, out) catch |err| switch (err) {
         error.HelpShown => return,
@@ -136,59 +203,68 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
     var n_params: u64 = 0;
     for (file.tensors) |t| n_params += t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
 
-    // The tests run from an empty cache, one after the other, so one context serves both.
-    const n_ctx = @max(o.n_prompt, o.n_gen + 1);
-    var runner = lib.engine.Runner.init(gpa, be, model.decoder(), .{ .n_ctx = n_ctx, .max_batch = o.batch }) catch |err|
-        fail("cannot set up the runner: {t}", .{err});
-    defer runner.deinit();
-
-    // Random token ids, as llama-bench uses; the cost of a step does not depend on which ones.
     const ids = try gpa.alloc(u32, @max(o.n_prompt, o.n_gen));
     defer gpa.free(ids);
     var prng = std.Random.DefaultPrng.init(0x5eed);
     for (ids) |*id| id.* = prng.random().uintLessThan(u32, model.nVocab());
 
+    var bench: Bench = .{ .io = io, .be = be, .o = o, .ids = ids };
+    defer if (bench.runner) |*r| r.deinit();
+    defer if (bench.eng) |e| e.destroy();
+    // The tests run from an empty cache, one after the other, so one context serves both.
+    if (o.parallel == 0) {
+        bench.runner = lib.engine.Runner.init(gpa, be, model.decoder(), .{
+            .n_ctx = @max(o.n_prompt, o.n_gen + 1),
+            .max_batch = o.batch,
+            .dtype_k = o.kv.dtype_k,
+            .dtype_v = o.kv.dtype_v,
+            .window = o.kv.window,
+        }) catch |err| fail("cannot set up the runner: {t}", .{err});
+    } else {
+        bench.eng = lib.engine.Engine.create(gpa, be, model.decoder(), .{
+            .max_num_seqs = o.parallel,
+            .max_num_batched_tokens = @max(o.batch, o.parallel),
+            .max_model_len = @max(o.n_prompt + 1, o.n_gen + 2),
+            .kv = o.kv.config(.paged),
+        }) catch |err| fail("cannot set up the engine: {t}", .{err});
+        const e = bench.eng.?;
+        std.debug.print("engine: {d} requests at once, kv cache {d:.1} MiB ({s}, {d} blocks of {d} tokens, {s}/{s})\n", .{
+            o.parallel,                          @as(f64, @floatFromInt(e.store.nbytes())) / (1 << 20),
+            @tagName(o.kv.layout orelse .paged), e.plan.groups[0].n_blocks,
+            e.plan.groups[0].block_size,         @tagName(o.kv.dtype_k),
+            @tagName(o.kv.dtype_v),
+        });
+    }
+
     // Warm-up: the first step faults in the mapped weights and sizes the backend's scratch memory.
-    _ = runner.eval(ids[0..@min(ids.len, 8)]) catch |err| fail("evaluation failed: {t}", .{err});
+    if (bench.eng) |e| {
+        _ = e.add(ids[0..@min(ids.len, 8)], .{ .max_tokens = 1 }) catch |err| fail("evaluation failed: {t}", .{err});
+        while (e.hasWork()) e.step() catch |err| fail("evaluation failed: {t}", .{err});
+    } else {
+        _ = bench.runner.?.eval(ids[0..@min(ids.len, 8)]) catch |err| fail("evaluation failed: {t}", .{err});
+    }
 
     const rates = try gpa.alloc(f64, o.reps);
     defer gpa.free(rates);
-
-    var pp: ?Stat = null;
-    if (o.n_prompt > 0) {
-        for (rates, 1..) |*rate, rep| {
-            runner.reset();
-            if (lib.cpu.profile(be)) |prof| prof.reset();
-            const t0 = std.Io.Timestamp.now(io, .awake);
-            _ = runner.eval(ids[0..o.n_prompt]) catch |err| fail("evaluation failed: {t}", .{err});
-            const elapsed = seconds(t0.durationTo(std.Io.Timestamp.now(io, .awake)));
-            rate.* = @as(f64, @floatFromInt(o.n_prompt)) / elapsed;
-            std.debug.print("pp{d} run {d}/{d}: {d:.2} t/s\n", .{ o.n_prompt, rep, o.reps, rate.* });
-            if (rep == o.reps) printProfile(be, "pp", elapsed);
-        }
-        pp = Stat.of(rates);
-    }
-    var tg: ?Stat = null;
-    if (o.n_gen > 0) {
-        for (rates, 1..) |*rate, rep| {
-            runner.reset();
-            if (lib.cpu.profile(be)) |prof| prof.reset();
-            const t0 = std.Io.Timestamp.now(io, .awake);
-            for (0..o.n_gen) |i| _ = runner.eval(ids[i..][0..1]) catch |err| fail("evaluation failed: {t}", .{err});
-            const elapsed = seconds(t0.durationTo(std.Io.Timestamp.now(io, .awake)));
-            rate.* = @as(f64, @floatFromInt(o.n_gen)) / elapsed;
-            std.debug.print("tg{d} run {d}/{d}: {d:.2} t/s\n", .{ o.n_gen, rep, o.reps, rate.* });
-            if (rep == o.reps) printProfile(be, "tg", elapsed);
-        }
-        tg = Stat.of(rates);
-    }
+    const pp: ?Stat = if (o.n_prompt > 0) bench.measure(.pp, rates) else null;
+    const tg: ?Stat = if (o.n_gen > 0) bench.measure(.tg, rates) else null;
 
     const mib = @as(f64, @floatFromInt(model.weights.nbytes())) / (1 << 20);
     const name = std.fs.path.basename(path);
     const simd_name = if (o.simd and lib.build_options.simd) "on" else "off";
+    var label: [32]u8 = undefined;
     try out.writeAll("| model | size | params | threads | simd | test | t/s |\n|---|---:|---:|---:|---|---|---:|\n");
-    if (pp) |s| try out.print("| {s} | {d:.1} MiB | {d:.1} M | {d} | {s} | pp{d} | {d:.2} ± {d:.2} |\n", .{ name, mib, @as(f64, @floatFromInt(n_params)) / 1e6, threads, simd_name, o.n_prompt, s.mean, s.sd });
-    if (tg) |s| try out.print("| {s} | {d:.1} MiB | {d:.1} M | {d} | {s} | tg{d} | {d:.2} ± {d:.2} |\n", .{ name, mib, @as(f64, @floatFromInt(n_params)) / 1e6, threads, simd_name, o.n_gen, s.mean, s.sd });
+    for ([_]struct { s: ?Stat, which: Test }{ .{ .s = pp, .which = .pp }, .{ .s = tg, .which = .tg } }) |row| {
+        const s = row.s orelse continue;
+        const n = if (row.which == .pp) o.n_prompt else o.n_gen;
+        const text = if (o.parallel > 0)
+            std.fmt.bufPrint(&label, "{t}{d} x{d}", .{ row.which, n, o.parallel }) catch unreachable
+        else
+            std.fmt.bufPrint(&label, "{t}{d}", .{ row.which, n }) catch unreachable;
+        try out.print("| {s} | {d:.1} MiB | {d:.1} M | {d} | {s} | {s} | {d:.2} ± {d:.2} |\n", .{
+            name, mib, @as(f64, @floatFromInt(n_params)) / 1e6, threads, simd_name, text, s.mean, s.sd,
+        });
+    }
     try out.flush();
 
     var failed = false;

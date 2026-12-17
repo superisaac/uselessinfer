@@ -18,7 +18,7 @@ comptime {
 pub const format: formats.Format = .{
     .dequantRow = dequantRow,
     .dotF32 = dotF32,
-    .quantizeRow = null,
+    .quantizeRow = quantizeRow,
     .dot_type = .q8_0,
     .vecDot = .{ .scalar = Kernels(false).vecDot, .simd = Kernels(simd.enabled).vecDot },
     .vecDot4 = .{ .scalar = Kernels(false).vecDot4, .simd = Kernels(simd.enabled).vecDot4 },
@@ -35,6 +35,36 @@ pub fn dequantRow(src: [*]const u8, dst: [*]f32, n: usize) void {
             y[j + block_elems / 2] = @as(f32, @floatFromInt(@as(i32, byte >> 4) - 8)) * d;
         }
     }
+}
+
+/// Encode `n` f32 values (a multiple of 32), the format of a quantized KV cache. The scale is `max / -8` where
+/// `max` is the element of largest magnitude *with its sign*, so that element lands exactly on the quant 0 (-8) and
+/// the 16 quants cover the range; the opposite end saturates at 15 (error up to one step, as in llama.cpp). Values
+/// that are not finite are clamped instead of invoking undefined behavior.
+pub fn quantizeRow(src: [*]const f32, dst: [*]u8, n: usize) void {
+    const blocks: [*]Block = @ptrCast(@alignCast(dst));
+    for (0..n / block_elems) |b| {
+        const x = src + b * block_elems;
+        var amax: f32 = 0;
+        var max: f32 = 0;
+        for (0..block_elems) |i| {
+            if (amax < @abs(x[i])) {
+                amax = @abs(x[i]);
+                max = x[i];
+            }
+        }
+        const d = max / -8;
+        const id: f32 = if (d != 0) 1 / d else 0;
+        blocks[b].d = @floatCast(d);
+        for (0..block_elems / 2) |j| {
+            blocks[b].qs[j] = quant(x[j] * id) | (quant(x[j + block_elems / 2] * id) << 4);
+        }
+    }
+}
+
+/// The quant of a scaled value: `trunc(v + 8.5)` limited to 0 ..= 15.
+fn quant(v: f32) u8 {
+    return @intFromFloat(@min(@max(v + 8.5, 0), 15));
 }
 
 pub fn dotF32(row: [*]const u8, x: [*]const f32, n: usize) f32 {
@@ -62,6 +92,50 @@ test "q4_0 decodes a hand-made block" {
         try std.testing.expectEqual((@as(f32, @floatFromInt(j)) - 8) * 0.5, y[j]);
         try std.testing.expectEqual((@as(f32, @floatFromInt(15 - j)) - 8) * 0.5, y[j + 16]);
     }
+}
+
+test "q4_0 encodes values on the grid exactly" {
+    // x = d * (q - 8) with d = 0.5; the element -4 (quant 0) has the largest magnitude, so the encoder picks d = 0.5.
+    var x: [32]f32 = undefined;
+    for (0..16) |j| {
+        x[j] = (@as(f32, @floatFromInt(j)) - 8) * 0.5;
+        x[j + 16] = (@as(f32, @floatFromInt(15 - j)) - 8) * 0.5;
+    }
+    var enc: [18]u8 align(8) = undefined;
+    quantizeRow(&x, &enc, 32);
+    const blk: *const Block = @ptrCast(&enc);
+    try std.testing.expectEqual(@as(f16, 0.5), blk.d);
+    for (0..16) |j| try std.testing.expectEqual(@as(u8, @intCast(j | ((15 - j) << 4))), blk.qs[j]);
+    var y: [32]f32 = undefined;
+    dequantRow(&enc, &y, 32);
+    try std.testing.expectEqualSlices(f32, &x, &y);
+}
+
+test "q4_0 encoder error is at most one step, zeros and non-finite values are safe" {
+    var prng = std.Random.DefaultPrng.init(8);
+    const r = prng.random();
+    var x: [96]f32 = undefined;
+    var enc: [3 * 18]u8 align(8) = undefined;
+    var y: [96]f32 = undefined;
+    for (0..50) |_| {
+        const scale = std.math.pow(f32, 10, r.float(f32) * 4 - 2);
+        for (&x) |*v| v.* = r.floatNorm(f32) * scale;
+        quantizeRow(&x, &enc, 96);
+        dequantRow(&enc, &y, 96);
+        const blocks: [*]const Block = @ptrCast(&enc);
+        for (0..3) |b| {
+            const d = @abs(@as(f32, blocks[b].d));
+            // The largest element lands on the grid; the opposite end saturates one step short.
+            for (x[b * 32 ..][0..32], y[b * 32 ..][0..32]) |a, c| try std.testing.expect(@abs(a - c) <= 1.01 * d);
+        }
+    }
+    @memset(&x, 0);
+    quantizeRow(&x, &enc, 96);
+    dequantRow(&enc, &y, 96);
+    for (y) |v| try std.testing.expectEqual(@as(f32, 0), v);
+    x[3] = std.math.nan(f32);
+    x[40] = std.math.inf(f32);
+    quantizeRow(&x, &enc, 96); // must not trap
 }
 
 test "q4_0 dot equals dot of the decoded row" {

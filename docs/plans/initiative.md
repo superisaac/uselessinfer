@@ -146,15 +146,15 @@ uselessinfer/
 │   ├── kv/
 │   │   ├── kv.zig                 # aggregator
 │   │   ├── store.zig              # device-side K/V buffers (via backend.alloc) and KVLayer views
-│   │   ├── spec.zig               # KVSpec / KVGroup / KVConfig (M3)
-│   │   ├── block_pool.zig         # free queue + ref counts + hash index (M3)
-│   │   ├── manager.zig            # block tables, slot mapping, prefix matching, window freeing (M3)
+│   │   ├── spec.zig               # KVSpec / KVConfig / the plan: groups, block counts, budget (M3)
+│   │   ├── block_pool.zig         # free queue + ref counts (M3); the hash index comes with the prefix cache (M6)
+│   │   ├── manager.zig            # block tables, slot mapping, window freeing (M3); prefix matching (M6)
 │   │   └── tier.zig               # RAM hot tier / SSD cold tier (M6)
-│   ├── engine/                    # runner, sampler (M1); request, scheduler, engine (M3)
+│   ├── engine/                    # runner, sampler (M1); executor, request, scheduler, engine (M3)
 │   ├── tokenizer/                 # bpe, pretok, unicode tables, chat templates; spm later
 │   └── server/                    # http, openai (M6)
 ├── tools/                         # compare_llama.py (inspect / tokenize), compare_generate.py (logits / greedy text), gen_unicode.py
-├── tests/                         # ref_ops + ref_model (f64 oracles), conformance (per backend), model_e2e
+├── tests/                         # ref_ops + ref_model (f64 oracles), conformance (per backend), model_e2e, engine_e2e (+ engine_harness)
 ├── bench/
 └── docs/plans/initiative.md
 ```
@@ -414,12 +414,12 @@ pub const KVConfig = struct {
 | Dimension | Option | Implementation notes | Milestone |
 |---|---|---|---|
 | Layout | contiguous | One block of `block_size = max_len` per sequence: simplest for a single stream, no block-management overhead | M3 |
-| Layout | paged | BlockPool + per-sequence block table; ref counting; CoW for parallel sampling / beam | M3 |
+| Layout | paged | BlockPool + per-sequence block table; ref counting. No copy-on-write in M3: only full blocks are ever shared (by the prefix cache, M6) and tables are append-only; parallel sampling / beam would need it | M3 |
 | Element type | f16 (default) / bf16 / f32 | K and V configurable separately | M3 |
 | Element type | q8_0 / q4_0 | `kv_write` quantizes, attention dequantizes inline; 32-element blocks along head_dim | M3 |
 | Element type | affine4 / affine8 (oMLX) | later | M7 |
 | Window | full | | M3 |
-| Window | sliding(window) | Blocks outside the window are freed and replaced by the null block (vLLM's approach); no ring buffer, to stay compatible with prefix caching and preemption | M3 |
+| Window | sliding(window) | Blocks wholly outside the window are freed and their table entries written as 0 (vLLM's approach, without a reserved null block: see "As built (M3)"); no ring buffer, to stay compatible with prefix caching and preemption | M3 |
 | Prefix reuse | hash chain | `hash = H(parent_hash, block_tokens, extra)`, only full blocks are cached; block tokens are re-verified on a hit to rule out collisions; `extra` carries an optional `cache_salt` | M6 |
 | Tiering | RAM hot tier + SSD cold tier | Evicted hashed blocks are written to disk and read back on a prefix hit; hits survive restarts | M6 |
 | Special caches | MLA latent / state caches | New `KVSpec` variants; the scheduler is unchanged | M7 |
@@ -437,7 +437,7 @@ pub const Block = struct {
 ```
 
 - All blocks are created once at startup. The head of the free queue is the LRU block. A hit "touches" the block (`ref_cnt += 1` and unlink it from the free queue). When a request finishes, its blocks are appended to the tail in **reverse** order (the last block is least likely to be hit again, so it is evicted first). Block tables are append-only.
-- In-block layout is `[block_size][n_kv_heads][head_dim]`; `slot = block_id * block_size + offset`; `block 0` is reserved as the null block.
+- In-block layout is `[block_size][n_kv_heads][head_dim]`; `slot = block_id * block_size + offset`. There is no reserved null block (M3 as built): table entries outside the attended range are ignored and may hold anything.
 - **Hybrid attention.** In M3 each `KVGroup` gets its own BlockPool with capacity split proportionally to its token budget. vLLM's "unified page size, one shared pool" is a later optimization. For prefix hits across groups we take the intersection of the per-group hits (vLLM's full + X approach).
 - **SSD block files.** One file per block (all layers' K/V), sharded into directories by hash. The header carries a magic number, version, a **model fingerprint** (hash of architecture + shapes + dtypes, so a different model or quantization can never produce a false hit), `block_size`, KV dtypes, token ids and a payload checksum. At startup the directory is scanned to rebuild the index, and LRU eviction enforces the size cap. Compatibility with oMLX's safetensors block files is not a goal.
 
@@ -460,7 +460,7 @@ pub const AttnMeta = struct {
     n_seqs: u32,
     q_start: Tensor, // [n_seqs + 1] start of each sequence in the flat token dimension
     ctx_len: Tensor, // [n_seqs] total context length including this step's new tokens
-    block_table: Tensor, // [n_seqs, max_blocks]; 0 = null block
+    block_table: Tensor, // [n_seqs, max_blocks]; entries outside the attended range are never read
     block_size: u32,
     window: u32, // 0 = full
 };
@@ -557,7 +557,7 @@ llama-bench -m MODEL.gguf -p 512 -n 128 -r 2 -ngl 0,99 -t 8 -o md   # ngl 0 = CP
 | M0 | Scaffolding | - | 0.5 wk | [x] |
 | M1 | GGUF + scalar CPU dense inference | M0 | 2–3 wk | [x] |
 | M2 | CPU performance (SIMD / threads / K-quants) | M1 | 2 wk | [x] |
-| M3 | Engine core + KV options | M1 | 2–3 wk | [ ] |
+| M3 | Engine core + KV options | M1 | 2–3 wk | [x] |
 | M4 | Metal backend | M1 (parallel with M3) | 3–4 wk | [ ] |
 | M5 | MoE | M3, M4 | 2 wk | [ ] |
 | M6 | Prefix cache + tiering + serving | M3, M5 | 2–3 wk | [ ] |
@@ -626,6 +626,13 @@ uselessinfer run -m SmolLM2-135M-Instruct-Q8_0.gguf -p "The capital of France is
 
 - **Scope:** Request / Scheduler (token budget, chunked prefill, preemption); `KVSpec` / BlockPool / Manager (paged + contiguous + sliding); KV dtypes (f16 / q8_0 / q4_0); paged attention on CPU; the full Sampler; `run --parallel N`.
 - **Acceptance:** greedy outputs of concurrent requests equal those of running each alone; outputs are unchanged after a preemption and recovery; BlockPool property tests pass; end-to-end tests cover the KV option matrix; the M3 targets in §8.
+
+**As built (M3).** Everything in the scope above landed and the acceptance commands pass. The plan, the design and the full list of deviations are in [`m3-engine.md`](m3-engine.md) (section 7).
+
+- **Structure.** `kv/spec.zig` turns the layers' `KVSpec`s and a `KVConfig` into a plan (layers with an equal spec share one pool and one block table, up to four groups, so hybrid sliding/full models work; paged or contiguous; K and V types f32, f16, bf16, q8_0 or q4_0 separately; a budget as a fraction, bytes or a block count), `block_pool.zig` and `manager.zig` do the accounting, `engine/executor.zig` runs one batch of any mix of sequences, `Runner` is now a one-sequence contiguous manager over it, and `request.zig`, `scheduler.zig` and `engine.zig` add requests, vLLM-style scheduling (no prefill/decode phases, chunked prefill, preemption by recompute) and the engine's `step`. The sampler has min-p, the three penalties and logprobs. The `Backend` interface did not change.
+- **Batching is invisible.** A request gives the same tokens and the same logits, bit for bit, alone or among others, with any chunking, layout, cache type, window or thread count, and after being preempted and recomputed. The tests compare bits without a tolerance (`tests/engine_e2e.zig`: 200 configurations, preemption on four pools, a hybrid model against the f64 oracle, random workloads, SmolLM2 with 4 concurrent requests); deliberately broken `trim`, preemption and q4_0 rounding were caught.
+- **Speed (SmolLM2 Q8_0, M2 Max, 8 threads, ReleaseFast).** Single stream: runner pp512 1809 / tg128 330 t/s, engine 1835 / 319, the same as M2 in alternating runs of both builds. 8 concurrent requests: 991 t/s aggregate, 3.1x one request (3.06 to 3.13 over four alternating rounds): the 3x target is met with a small margin; the matmul amortizes the batch, `act_mul` and the per-request sampling do not, and thread hand-off (about 10 us per parallel region) is what makes finer chunks no help. Paged against contiguous: no measurable overhead (1 to 2% noise). A q8_0 or q4_0 cache costs 23 to 24% of the 8-request throughput (the attention over it is the scalar reference).
+- **Deviations from the draft.** No reserved null block (a released table entry is written as 0; entries outside the attended range may hold anything); no copy-on-write (only full blocks are shared, by the prefix cache); the hash index and prefix matching moved to M6; `Budget.fraction` is a fraction of the memory for the KV cache alone, and byte and fraction budgets never allocate more than the sequences can use; stop strings wait for M6 (they need text), stop tokens are reported with `finish = .stop`; `Arch.swa_pattern` says which layers slide and `KVConfig.window` is a lossy override; `run` and `bench` gained `--parallel` and the `--kv-*` options.
 
 ### M4 Metal Backend
 

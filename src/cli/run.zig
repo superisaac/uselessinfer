@@ -1,4 +1,5 @@
-//! The `run` command: load a model and generate text from a prompt.
+//! The `run` command: load a model and generate text from a prompt, as one request or several at once (`--parallel`)
+//! through the engine.
 const std = @import("std");
 const lib = @import("uselessinfer");
 const args_util = @import("args.zig");
@@ -6,6 +7,7 @@ const args_util = @import("args.zig");
 const Args = args_util.Args;
 const fail = args_util.fail;
 const Tokenizer = lib.tokenizer.Tokenizer;
+const engine = lib.engine;
 
 pub const usage =
     \\Usage: uselessinfer run -m <model.gguf> [options]
@@ -13,13 +15,18 @@ pub const usage =
     \\  -m, --model <path>       GGUF model (required)
     \\  -p, --prompt <text>      prompt text
     \\  -n, --n-predict <n>      tokens to generate (default 128)
-    \\  -c, --ctx-size <n>       context size (default: the model's, at most 4096)
-    \\  -b, --batch-size <n>     prompt tokens evaluated per step (default 512)
+    \\  -c, --ctx-size <n>       longest sequence (default: prompt plus -n, within the model's context and at most 4096)
+    \\  -b, --batch-size <n>     tokens computed per step, over all requests (default 512)
     \\  -t, --threads <n>        threads (default: the performance cores of this machine)
     \\      --simd <on|off>      vector kernels (default on)
+    \\      --parallel <n>       run n requests with this prompt at once, with seeds seed, seed+1, ... (default 1)
     \\      --temp <t>           sampling temperature; 0 is greedy (default 0.8)
     \\      --top-k <k>          keep the k likeliest tokens; 0 disables (default 40)
     \\      --top-p <p>          nucleus sampling threshold; 1 disables (default 0.95)
+    \\      --min-p <p>          drop tokens less likely than p times the likeliest; 0 disables (default 0)
+    \\      --repeat-penalty <r>    penalize the tokens of the prompt and the output; 1 disables (default 1)
+    \\      --presence-penalty <p>  subtract p from the logit of every token of the output (default 0)
+    \\      --frequency-penalty <p> subtract p per occurrence in the output (default 0)
     \\      --seed <n>           random seed (default: random)
     \\      --chat               wrap the prompt as a user message in ChatML (the only chat format built in)
     \\      --system <text>      system message for --chat
@@ -27,6 +34,7 @@ pub const usage =
     \\      --prompt-ids <a,b,c> debug: use these token ids as the prompt and print token ids
     \\      --logits-stats       debug: print the first, last and summed logits of the prompt
     \\      --logits-at <ids>    debug: print the logits of these token ids (comma separated)
+++ args_util.KvOptions.usage ++
     \\  -h, --help               show this help
     \\
 ;
@@ -40,15 +48,21 @@ const Options = struct {
     batch: u32 = 512,
     threads: u32 = 0,
     simd: bool = true,
+    parallel: u32 = 1,
     temp: f32 = 0.8,
     top_k: u32 = 40,
     top_p: f32 = 0.95,
+    min_p: f32 = 0,
+    repeat_penalty: f32 = 1,
+    presence_penalty: f32 = 0,
+    frequency_penalty: f32 = 0,
     seed: ?u64 = null,
     chat: bool = false,
     system: ?[]const u8 = null,
     echo: bool = true,
     logits_stats: bool = false,
     logits_at: ?[]const u8 = null,
+    kv: args_util.KvOptions = .{},
 };
 
 fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
@@ -74,12 +88,22 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.threads = a.int(u32, arg);
         } else if (args_util.is(arg, "", "--simd")) {
             o.simd = a.onOff(arg);
+        } else if (args_util.is(arg, "", "--parallel")) {
+            o.parallel = a.int(u32, arg);
         } else if (args_util.is(arg, "", "--temp")) {
             o.temp = a.float(arg);
         } else if (args_util.is(arg, "", "--top-k")) {
             o.top_k = a.int(u32, arg);
         } else if (args_util.is(arg, "", "--top-p")) {
             o.top_p = a.float(arg);
+        } else if (args_util.is(arg, "", "--min-p")) {
+            o.min_p = a.float(arg);
+        } else if (args_util.is(arg, "", "--repeat-penalty")) {
+            o.repeat_penalty = a.float(arg);
+        } else if (args_util.is(arg, "", "--presence-penalty")) {
+            o.presence_penalty = a.float(arg);
+        } else if (args_util.is(arg, "", "--frequency-penalty")) {
+            o.frequency_penalty = a.float(arg);
         } else if (args_util.is(arg, "", "--seed")) {
             o.seed = a.int(u64, arg);
         } else if (args_util.is(arg, "", "--chat")) {
@@ -92,7 +116,7 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.logits_stats = true;
         } else if (args_util.is(arg, "", "--logits-at")) {
             o.logits_at = a.value(arg);
-        } else {
+        } else if (!o.kv.parse(&a, arg)) {
             fail("run: unknown option '{s}' (try run --help)", .{arg});
         }
     }
@@ -101,6 +125,8 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
     if (o.prompt != null and o.prompt_ids != null) fail("run: use either -p or --prompt-ids, not both", .{});
     if ((o.chat or o.system != null) and o.prompt == null) fail("run: --chat and --system need a text prompt (-p)", .{});
     if (o.system != null and !o.chat) fail("run: --system only applies with --chat", .{});
+    if (o.parallel == 0) fail("run: --parallel must be at least 1", .{});
+    if (o.batch == 0) fail("run: --batch-size must be at least 1", .{});
     return o;
 }
 
@@ -141,46 +167,157 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
     if (prompt.items.len == 0) fail("the prompt is empty", .{});
     for (prompt.items) |id| if (id >= model.nVocab()) fail("prompt token {d} is outside the vocabulary ({d})", .{ id, model.nVocab() });
 
-    const n_ctx = if (o.n_ctx != 0) o.n_ctx else if (model.hp.n_ctx_train != 0) @min(model.hp.n_ctx_train, 4096) else 4096;
+    // A sequence is never longer than the prompt and what is asked of it, so the cache need not hold more.
+    const model_ctx: u64 = if (hp.n_ctx_train != 0) @min(hp.n_ctx_train, 4096) else 4096;
+    const n_ctx: u32 = if (o.n_ctx != 0) o.n_ctx else @intCast(@min(prompt.items.len + @max(o.n_predict, 1), model_ctx));
     if (prompt.items.len >= n_ctx) fail("the prompt has {d} tokens but the context holds {d}", .{ prompt.items.len, n_ctx });
-    var runner = lib.engine.Runner.init(gpa, be, model.decoder(), .{ .n_ctx = n_ctx, .max_batch = o.batch }) catch |err|
-        fail("cannot set up the runner: {t}", .{err});
-    defer runner.deinit();
-    std.debug.print("context: {d} tokens, kv cache {d:.1} MiB\n", .{ n_ctx, @as(f64, @floatFromInt(runner.store.nbytes())) / (1 << 20) });
+
+    var debug: Debug = .{ .stats = o.logits_stats };
+    defer debug.at.deinit(gpa);
+    if (o.logits_at) |list| {
+        parseIds(gpa, list, &debug.at) catch |err| fail("--logits-at: {t}", .{err});
+        for (debug.at.items) |id| if (id >= model.nVocab()) fail("--logits-at: token {d} is outside the vocabulary ({d})", .{ id, model.nVocab() });
+    }
+    const e = engine.Engine.create(gpa, be, model.decoder(), .{
+        .max_num_seqs = o.parallel,
+        .max_num_batched_tokens = @max(o.batch, o.parallel),
+        .max_model_len = n_ctx,
+        .kv = o.kv.config(.paged),
+        .observer = if (debug.wanted()) .{ .ctx = &debug, .onLogits = Debug.onLogits } else null,
+    }) catch |err| failEngine(err, n_ctx);
+    defer e.destroy();
+    printKvInfo(e, n_ctx, o.kv);
+
+    // The model's end-of-generation tokens end a request.
+    var stops: std.ArrayList(u32) = .empty;
+    defer stops.deinit(gpa);
+    if (tok) |*t| for (0..t.n_vocab) |id| if (t.isEog(@intCast(id))) try stops.append(gpa, @intCast(id));
 
     var seed = o.seed orelse 0;
     if (o.seed == null) io.random(std.mem.asBytes(&seed));
-    var sampler = try lib.engine.Sampler.init(gpa, model.nVocab(), .{ .temp = o.temp, .top_k = o.top_k, .top_p = o.top_p, .seed = seed });
-    defer sampler.deinit();
-
-    var printer: Printer = .{ .gpa = gpa, .out = out, .tok = if (tok) |*t| t else null };
-    defer printer.deinit();
-    if (o.echo and !o.chat and o.prompt != null) try out.writeAll(o.prompt.?);
-
-    const t_start = std.Io.Timestamp.now(io, .awake);
-    var logits = runner.eval(prompt.items) catch |err| fail("evaluation failed: {t}", .{err});
-    const t_prompt = std.Io.Timestamp.now(io, .awake);
-    if (o.logits_stats) printLogitsStats(logits);
-    if (o.logits_at) |list| try printLogitsAt(gpa, list, logits);
-
-    var n_gen: u32 = 0;
-    while (n_gen < o.n_predict) {
-        const next = sampler.sample(logits);
-        if (tok) |*t| if (t.isEog(next)) break;
-        try printer.token(next);
-        n_gen += 1;
-        if (n_gen == o.n_predict) break;
-        logits = runner.eval(&.{next}) catch |err| switch (err) {
-            error.ContextFull => break,
-            else => fail("evaluation failed: {t}", .{err}),
+    const n = o.parallel;
+    const ids = try gpa.alloc(engine.RequestId, n);
+    defer gpa.free(ids);
+    // What each request generated, without the token that stopped it, and why it ended.
+    const outputs = try gpa.alloc(std.ArrayList(u32), n);
+    defer gpa.free(outputs);
+    @memset(outputs, .empty);
+    defer for (outputs) |*l| l.deinit(gpa);
+    const finish = try gpa.alloc(?engine.FinishReason, n);
+    defer gpa.free(finish);
+    @memset(finish, null);
+    for (ids, 0..) |*id, i| {
+        id.* = e.add(prompt.items, .{
+            .max_tokens = @max(o.n_predict, 1), // -n 0 still evaluates the prompt (for the debug options); nothing is shown
+            .stop_ids = stops.items,
+            .sampling = .{
+                .temp = o.temp,
+                .top_k = o.top_k,
+                .top_p = o.top_p,
+                .min_p = o.min_p,
+                .seed = seed +% i,
+                .repetition_penalty = o.repeat_penalty,
+                .presence_penalty = o.presence_penalty,
+                .frequency_penalty = o.frequency_penalty,
+            },
+        }) catch |err| switch (err) {
+            error.InvalidArgument => fail("invalid sampling options: check --temp, --top-p, --min-p and the penalties", .{}),
+            else => fail("cannot queue request {d}: {t}", .{ i + 1, err }),
         };
     }
-    try printer.finish();
+
+    // One request streams as it goes; several print when they are all done.
+    var printer: Printer = .{ .gpa = gpa, .out = out, .tok = if (tok) |*t| t else null };
+    defer printer.deinit();
+    if (n == 1 and o.echo and !o.chat and o.prompt != null) try out.writeAll(o.prompt.?);
+
+    const t_start = std.Io.Timestamp.now(io, .awake);
+    var t_first = t_start;
+    var n_events: u32 = 0; // tokens of the first request, the one that stopped it included
+    var n_generated: u64 = 0;
+    while (e.hasWork()) {
+        e.step() catch |err| fail("generation failed: {t}", .{err});
+        for (e.events()) |ev| {
+            const i: usize = @intCast(ev.id - ids[0]);
+            if (i == 0) {
+                n_events += 1;
+                if (n_events == 1) t_first = std.Io.Timestamp.now(io, .awake);
+            }
+            if (ev.finish) |f| finish[i] = f;
+            if (ev.finish == .stop or o.n_predict == 0) continue;
+            try outputs[i].append(gpa, ev.token);
+            n_generated += 1;
+            if (n == 1) try printer.token(ev.token);
+        }
+    }
     const t_end = std.Io.Timestamp.now(io, .awake);
 
-    printStats("prompt", prompt.items.len, t_start.durationTo(t_prompt));
-    printStats("generation", n_gen, t_prompt.durationTo(t_end));
+    if (n == 1) {
+        try printer.finish();
+        printStats("prompt", prompt.items.len, t_start.durationTo(t_first));
+        printStats("generation", n_events -| 1, t_first.durationTo(t_end));
+    } else {
+        for (outputs, finish, 0..) |l, f, i| {
+            try out.print("--- request {d}: {d} tokens, {t} ---\n", .{ i + 1, l.items.len, f.? });
+            if (o.echo and !o.chat and o.prompt != null) try out.writeAll(o.prompt.?);
+            var p: Printer = .{ .gpa = gpa, .out = out, .tok = if (tok) |*t| t else null };
+            defer p.deinit();
+            for (l.items) |id| try p.token(id);
+            try p.finish();
+        }
+        printStats("requests", n_generated, t_start.durationTo(t_end));
+        if (o.temp <= 0) for (outputs[1..]) |l| if (!std.mem.eql(u32, outputs[0].items, l.items)) {
+            std.debug.print("WARNING: greedy requests with the same prompt gave different outputs\n", .{});
+            break;
+        };
+    }
+    const st = e.stats();
+    if (n > 1 or st.preemptions > 0) {
+        std.debug.print("engine: {d} steps, {d} tokens computed, at most {d} requests at once, {d} preemptions\n", .{ st.steps, st.tokens, st.peak_running, st.preemptions });
+    }
 }
+
+/// The cache the engine planned, to stderr.
+fn printKvInfo(e: *const engine.Engine, n_ctx: u32, kv: args_util.KvOptions) void {
+    const g = e.plan.groups[0];
+    const layout = kv.layout orelse .paged;
+    std.debug.print("context: {d} tokens, kv cache {d:.1} MiB ({s}, {d} blocks of {d} tokens, {s}/{s}", .{
+        n_ctx,                @as(f64, @floatFromInt(e.store.nbytes())) / (1 << 20),
+        @tagName(layout),     g.n_blocks,
+        g.block_size,         @tagName(kv.dtype_k),
+        @tagName(kv.dtype_v),
+    });
+    if (e.plan.groups.len > 1) std.debug.print(", {d} groups", .{e.plan.groups.len});
+    std.debug.print(")\n", .{});
+}
+
+fn failEngine(err: anyerror, n_ctx: u32) noreturn {
+    switch (err) {
+        error.BudgetTooSmall => fail("the KV cache cannot hold one sequence of {d} tokens: raise --kv-blocks or lower -c", .{n_ctx}),
+        error.BadHeadSize => fail("a q8_0 or q4_0 KV cache needs a head size that is a multiple of 32, and this model's is not", .{}),
+        else => fail("cannot set up the engine: {t}", .{err}),
+    }
+}
+
+/// The debug options, as an observer of the engine: they show the logits the first token is sampled from.
+const Debug = struct {
+    stats: bool,
+    at: std.ArrayList(u32) = .empty,
+    done: bool = false,
+
+    fn wanted(d: *const Debug) bool {
+        return d.stats or d.at.items.len > 0;
+    }
+
+    fn onLogits(ctx: ?*anyopaque, id: engine.RequestId, logits: []const f32) void {
+        _ = id;
+        const d: *Debug = @ptrCast(@alignCast(ctx.?));
+        if (d.done) return;
+        d.done = true;
+        if (d.stats) printLogitsStats(logits);
+        for (d.at.items) |tok| std.debug.print("logits_at[{d}] = {d:.6}\n", .{ tok, logits[tok] });
+    }
+};
 
 /// Turn the text prompt into ids; with `--chat` it is wrapped in the model's chat format first.
 fn encodePrompt(gpa: std.mem.Allocator, tok: *const Tokenizer, file: *const lib.gguf.File, o: Options, out: *std.ArrayList(u32)) !void {
@@ -248,16 +385,6 @@ fn printLogitsStats(logits: []const f32) void {
     std.debug.print("logits[{d}]: {d:.4} {d:.4} {d:.4} ... {d:.4} {d:.4} {d:.4} sum = {d:.6}\n", .{
         n, logits[0], logits[1], logits[2], logits[n - 3], logits[n - 2], logits[n - 1], sum,
     });
-}
-
-fn printLogitsAt(gpa: std.mem.Allocator, list: []const u8, logits: []const f32) !void {
-    var ids: std.ArrayList(u32) = .empty;
-    defer ids.deinit(gpa);
-    try parseIds(gpa, list, &ids);
-    for (ids.items) |id| {
-        if (id >= logits.len) fail("--logits-at: token {d} is outside the vocabulary ({d})", .{ id, logits.len });
-        std.debug.print("logits_at[{d}] = {d:.6}\n", .{ id, logits[id] });
-    }
 }
 
 fn printStats(what: []const u8, n: usize, d: std.Io.Duration) void {

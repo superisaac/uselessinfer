@@ -28,6 +28,9 @@ pub const HParams = struct {
     rope_base: f32,
     /// Position multiplier of linear rope scaling (1 = no scaling).
     rope_freq_scale: f32,
+    /// Attention window of the sliding-window layers (`{arch}.attention.sliding_window`); 0 when the file has none.
+    /// Which layers slide is up to the architecture (`Arch.swa_pattern`).
+    sliding_window: u32 = 0,
 
     /// On failure `diag` says which key is at fault.
     pub fn fromGguf(f: *const gguf.File, arch: []const u8, diag: *Diag) Error!HParams {
@@ -51,6 +54,7 @@ pub const HParams = struct {
             .rope_dims = try k.optU32("rope.dimension_count") orelse head_dim,
             .rope_base = try k.optFloat("rope.freq_base") orelse 10000,
             .rope_freq_scale = try k.ropeScale(),
+            .sliding_window = try k.optU32("attention.sliding_window") orelse 0,
         };
         try hp.validate(&k);
         return hp;
@@ -165,6 +169,20 @@ fn sample(extra: anytype) ![]u8 {
         }
     }
     return w.finish();
+}
+
+test "the sliding window is optional" {
+    const bytes = try sample(.{.{ "llama.attention.sliding_window", 4096 }});
+    defer testing.allocator.free(bytes);
+    var f = try gguf.File.parse(testing.allocator, bytes);
+    defer f.close(testing.io);
+    var diag: Diag = .{};
+    try testing.expectEqual(@as(u32, 4096), (try HParams.fromGguf(&f, "llama", &diag)).sliding_window);
+    const plain = try sample(.{});
+    defer testing.allocator.free(plain);
+    var g = try gguf.File.parse(testing.allocator, plain);
+    defer g.close(testing.io);
+    try testing.expectEqual(@as(u32, 0), (try HParams.fromGguf(&g, "llama", &diag)).sliding_window);
 }
 
 test "defaults follow the llama conventions" {

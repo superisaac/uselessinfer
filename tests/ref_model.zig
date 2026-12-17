@@ -49,8 +49,21 @@ fn key(buf: []u8, comptime fmt: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, fmt, args) catch unreachable;
 }
 
+pub const Options = struct {
+    /// What the KV cache holds: K and V are rounded to these types (the engine's default is f16).
+    dtype_k: ref.CacheType = .f16,
+    dtype_v: ref.CacheType = .f16,
+    /// Attention window of each layer (0 = all); layers beyond the list attend to everything.
+    windows: []const u32 = &.{},
+};
+
 /// Logits of the token after `tokens` (the sequence starts at position 0).
 pub fn lastLogits(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u32) ![]f32 {
+    return lastLogitsWith(gpa, f, tokens, .{});
+}
+
+/// `lastLogits` with a KV cache of another type and attention windows.
+pub fn lastLogitsWith(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u32, opts: Options) ![]f32 {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -106,16 +119,18 @@ pub fn lastLogits(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u32) 
             try matmul(arena, cv[pos * kv_dim ..][0..kv_dim], h, wv, n_embd, kv_dim);
             for (0..n_head) |hh| ref.rope(q[hh * hd ..][0..hd], position, rope_dims, false, base, rope_scale, null);
             for (0..n_kv) |hh| ref.rope(ck[pos * kv_dim + hh * hd ..][0..hd], position, rope_dims, false, base, rope_scale, null);
-            // The engine's cache holds K and V in f16: the oracle sees what the cache holds. (Left unrounded, the
-            // difference would be amplified by the rounding of the quantized activations further on.)
-            for (ck[pos * kv_dim ..][0..kv_dim]) |*v| v.* = @as(f16, @floatCast(v.*));
-            for (cv[pos * kv_dim ..][0..kv_dim]) |*v| v.* = @as(f16, @floatCast(v.*));
+            // The engine's cache holds K and V in its element type (f16 by default): the oracle sees what the cache
+            // holds. (Left unrounded, the difference would be amplified by the rounding of the quantized activations
+            // further on.)
+            ref.roundToCache(opts.dtype_k, ck[pos * kv_dim ..][0..kv_dim], hd);
+            ref.roundToCache(opts.dtype_v, cv[pos * kv_dim ..][0..kv_dim], hd);
             try ref.attention(gpa, attn, q, ck, cv, pos, .{
                 .n_head = n_head,
                 .n_kv = n_kv,
                 .dk = hd,
                 .dv = hd,
                 .scale = 1 / @sqrt(@as(f32, @floatFromInt(hd))),
+                .window = if (l < opts.windows.len) opts.windows[l] else 0,
             });
             try matmul(arena, proj, attn, wo, q_dim, n_embd);
             for (x, proj) |*a, b| a.* += b;
@@ -133,4 +148,27 @@ pub fn lastLogits(gpa: Allocator, f: *const lib.gguf.File, tokens: []const u32) 
     const logits = try gpa.alloc(f32, n_vocab);
     try matmul(gpa, logits, h, output, n_embd, n_vocab);
     return logits;
+}
+
+/// The largest difference between two rows of logits, relative to the largest of 1 and the wanted values (infinite when
+/// `got` holds a value that is not finite).
+pub fn maxRelDiff(want: []const f32, got: []const f32) f32 {
+    std.debug.assert(want.len == got.len);
+    var scale: f32 = 1;
+    for (want) |x| scale = @max(scale, @abs(x));
+    var worst: f32 = 0;
+    for (want, got) |a, b| {
+        if (!std.math.isFinite(b)) return std.math.inf(f32);
+        worst = @max(worst, @abs(a - b));
+    }
+    return worst / scale;
+}
+
+pub fn expectLogitsClose(want: []const f32, got: []const f32, tol: f32) !void {
+    try std.testing.expectEqual(want.len, got.len);
+    const diff = maxRelDiff(want, got);
+    if (!(diff <= tol)) {
+        std.debug.print("logits differ by {d} of the largest logit, at most {d} allowed\n", .{ diff, tol });
+        return error.TestExpectedApproxEqAbs;
+    }
 }

@@ -39,9 +39,10 @@ pub fn build(b: *std.Build) void {
     if (b.args) |args| run_cmd.addArgs(args);
     b.step("run", "Run the CLI (arguments after --)").dependOn(&run_cmd.step);
 
+    const test_filters = b.option([]const []const u8, "test-filter", "Run only the tests whose name contains this (repeatable)") orelse &.{};
     const test_step = b.step("test", "Run unit tests");
     for ([_]*std.Build.Module{ mod, exe.root_module }) |m| {
-        const t = b.addTest(.{ .root_module = m });
+        const t = b.addTest(.{ .root_module = m, .filters = test_filters });
         test_step.dependOn(&b.addRunArtifact(t).step);
     }
 
@@ -50,7 +51,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "uselessinfer", .module = mod }},
-    }) });
+    }), .filters = test_filters });
     test_step.dependOn(&b.addRunArtifact(integration).step);
 
     const fmt_paths: []const []const u8 = &.{ "src", "tests", "build.zig", "build.zig.zon" };

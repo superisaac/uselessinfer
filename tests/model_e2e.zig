@@ -9,54 +9,8 @@ const ref_model = @import("ref_model.zig");
 const gpa = std.testing.allocator;
 const Fixture = lib.model.fixture.Options;
 
-/// Everything a loaded model needs to stay alive, in one place.
-const Loaded = struct {
-    bytes: []u8,
-    file: lib.gguf.File,
-    be: lib.backend.Backend,
-    model: lib.model.Model,
-
-    fn init(opts: Fixture) !*Loaded {
-        return initWith(opts, .{});
-    }
-
-    fn initWith(opts: Fixture, cpu: lib.cpu.Options) !*Loaded {
-        const l = try gpa.create(Loaded);
-        errdefer gpa.destroy(l);
-        l.bytes = try lib.model.fixture.tinyLlama(gpa, opts);
-        errdefer gpa.free(l.bytes);
-        l.file = try lib.gguf.File.parse(gpa, l.bytes);
-        errdefer l.file.close(std.testing.io);
-        l.be = try lib.cpu.createWith(gpa, std.testing.io, cpu);
-        errdefer l.be.deinit();
-        var diag: lib.diag.Diag = .{};
-        l.model = lib.model.Model.load(gpa, l.be, &l.file, &diag) catch |err| {
-            std.debug.print("load failed: {s}\n", .{diag.text()});
-            return err;
-        };
-        return l;
-    }
-
-    fn deinit(l: *Loaded) void {
-        l.model.deinit();
-        l.be.deinit();
-        l.file.close(std.testing.io);
-        gpa.free(l.bytes);
-        gpa.destroy(l);
-    }
-};
-
-fn expectLogitsClose(want: []const f32, got: []const f32, tol: f32) !void {
-    try std.testing.expectEqual(want.len, got.len);
-    var scale: f32 = 1;
-    for (want) |x| scale = @max(scale, @abs(x));
-    for (want, got, 0..) |a, b, i| {
-        if (@abs(a - b) > tol * scale) {
-            std.debug.print("logit {d}: want {d}, got {d} (scale {d})\n", .{ i, a, b, scale });
-            return error.TestExpectedApproxEqAbs;
-        }
-    }
-}
+const Loaded = lib.model.fixture.Loaded;
+const expectLogitsClose = ref_model.expectLogitsClose;
 
 const tokens = [_]u32{ 3, 17, 5, 5, 39, 0, 12, 8, 21, 30, 2, 11, 1 };
 
@@ -73,7 +27,7 @@ test "decoder matches the reference on every weight type" {
         .{ .n_embd = big.n_embd, .head_dim = big.head_dim, .n_ff = big.n_ff, .n_vocab = big.n_vocab, .dtype = .q6_k },
     };
     for (configs) |cfg| {
-        const l = try Loaded.init(cfg);
+        const l = try Loaded.init(gpa, cfg, .{});
         defer l.deinit();
         var runner = try lib.engine.Runner.init(gpa, l.be, l.model.decoder(), .{ .n_ctx = 32, .max_batch = 5 });
         defer runner.deinit();
@@ -97,7 +51,7 @@ test "attention shapes: multi-head, multi-query, partial rotary, large rope base
     for (configs) |cfg| {
         var c = cfg;
         c.dtype = .q8_0;
-        const l = try Loaded.init(c);
+        const l = try Loaded.init(gpa, c, .{});
         defer l.deinit();
         var runner = try lib.engine.Runner.init(gpa, l.be, l.model.decoder(), .{ .n_ctx = 16 });
         defer runner.deinit();
@@ -131,7 +85,7 @@ test "the thread count never changes the logits, and SIMD on or off agree closel
         var made: usize = 0;
         defer for (logits[0..made]) |x| gpa.free(x);
         for (configs) |cpu| {
-            const l = try Loaded.initWith(cfg, cpu);
+            const l = try Loaded.init(gpa, cfg, cpu);
             defer l.deinit();
             var runner = try lib.engine.Runner.init(gpa, l.be, l.model.decoder(), .{ .n_ctx = 32, .max_batch = 5 });
             defer runner.deinit();
@@ -149,18 +103,18 @@ test "the thread count never changes the logits, and SIMD on or off agree closel
 // attention, exp), and after 30 layers those rounding differences amplify to a few tenths in the logits; per
 // the numerical acceptance in docs/plans/initiative.md section 7, greedy tokens must agree until a near-tie
 // divergence whose two candidate logits differ by less than 1e-2.
-const smollm2 = struct {
-    const file = "SmolLM2-135M-Instruct-Q8_0.gguf";
-    const prompt = [_]u32{ 504, 3575, 282, 4649, 314 }; // "The capital of France is"
+pub const smollm2 = struct {
+    pub const file = "SmolLM2-135M-Instruct-Q8_0.gguf";
+    pub const prompt = [_]u32{ 504, 3575, 282, 4649, 314 }; // "The capital of France is"
     const first_logits = [_]f32{ 2.5098, -11.5182, -8.2801 };
     const last_logits = [_]f32{ -8.5022, -1.0440, -10.4661 };
-    const greedy = [_]u32{
+    pub const greedy = [_]u32{
         7042, 30,  7042,  314,   260,   3995, 2240, 281,  4649, 284,   260,
         1796, 768, 35488, 2240,  281,   260,  3284, 4353, 30,   7042,  314,
         1343, 327, 624,   13329, 22387, 715,  347,  260,  414,  46682,
     };
     /// The first token where our greedy choice differs from llama.cpp's (index 11: 3575 vs 1796).
-    const first_divergence = 11;
+    pub const first_divergence = 11;
 };
 
 test "SmolLM2 reproduces llama.cpp" {

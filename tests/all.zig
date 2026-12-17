@@ -3,4 +3,5 @@ test {
     _ = @import("ref_ops.zig");
     _ = @import("conformance.zig");
     _ = @import("model_e2e.zig");
+    _ = @import("engine_e2e.zig");
 }

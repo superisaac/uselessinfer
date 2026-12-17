@@ -10,6 +10,10 @@ pub const Arch = struct {
     rope: backend.RopeStyle,
     /// Gate activation of the feed-forward block.
     act: backend.Act = .silu,
+    /// Which layers attend through a sliding window of `HParams.sliding_window` positions: 0 none (whatever the file
+    /// says), 1 all, `n > 1` every layer except each `n`-th one (layer `i` is full attention when `(i + 1) % n == 0`;
+    /// gemma2: 2, gemma3: 6).
+    swa_pattern: u32 = 0,
 };
 
 pub const registry = [_]*const Arch{

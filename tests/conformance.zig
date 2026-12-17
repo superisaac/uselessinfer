@@ -371,17 +371,18 @@ fn testElementwise(h: *Harness) !void {
     try expectClose(want, aliased, 1e-6, "add aliased");
 }
 
-/// Round to the storage precision of the cache so the oracle sees what the kernel reads.
-fn stored(dtype: DType, x: f32) f32 {
-    return if (dtype == .f16) @as(f32, @as(f16, @floatCast(x))) else x;
+fn cacheType(dtype: DType) ref.CacheType {
+    return std.meta.stringToEnum(ref.CacheType, @tagName(dtype)).?;
 }
 
 fn testAttention(h: *Harness, kv_dtype: DType, window: u32, softcap: f32) !void {
     h.ws.reset();
     const n_head = 6;
     const n_kv = 2;
-    const dk = 16;
-    const dv = 8;
+    // The quantized formats need rows of whole blocks of 32 values.
+    const quantized = kv_dtype.blockElems() > 1;
+    const dk: u32 = if (quantized) 32 else 16;
+    const dv: u32 = if (quantized) 64 else 8;
     const bs = 4;
     const n_slots = 16 * bs;
     const max_blocks = 4;
@@ -443,20 +444,28 @@ fn testAttention(h: *Harness, kv_dtype: DType, window: u32, softcap: f32) !void 
             const slots_t = try h.i32Tensor(&.{@intCast(n)}, slots);
             try h.run(.{ .kv_write = .{ .kv = kv, .k = k_t, .v = v_t, .slots = slots_t } });
         }
-        for (dense_k[s]) |*x| x.* = stored(kv_dtype, x.*);
-        for (dense_v[s]) |*x| x.* = stored(kv_dtype, x.*);
+        ref.roundToCache(cacheType(kv_dtype), dense_k[s], dk);
+        ref.roundToCache(cacheType(kv_dtype), dense_v[s], dv);
     }
 
     const q_start = [_]i32{ 0, @intCast(n_new[0]), @intCast(total_new) };
     const ctx_len = [_]i32{ @intCast(ctx[0]), @intCast(ctx[1]) };
+    // Entries of blocks that lie wholly before the window of the first new token are never read: the manager writes 0
+    // for them (or the block was released); poison them to prove that the kernel does not touch them.
+    var seen = tables;
+    if (window > 0) for (0..2) |s| {
+        const first_pos = ctx[s] - n_new[s];
+        const lo = if (first_pos + 1 > window) first_pos + 1 - window else 0;
+        for (0..lo / bs) |b| seen[s][b] = -1;
+    };
     const meta: backend.AttnMeta = .{
         .n_seqs = 2,
         .q_start = try h.i32Tensor(&.{3}, &q_start),
         .ctx_len = try h.i32Tensor(&.{2}, &ctx_len),
-        .block_table = try h.i32Tensor(&.{ max_blocks, 2 }, &(tables[0] ++ tables[1])),
+        .block_table = try h.i32Tensor(&.{ max_blocks, 2 }, &(seen[0] ++ seen[1])),
         .window = window,
     };
-    const scale = 1.0 / @sqrt(@as(f32, dk));
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(dk)));
     const q_t = try h.f32Tensor(&.{ dk, n_head, @intCast(total_new) }, q);
     const out = try h.ws.alloc(.f32, &.{ dv * n_head, @intCast(total_new) });
     try h.run(.{ .attention = .{ .out = out, .q = q_t, .kv = kv, .meta = meta, .scale = scale, .softcap = softcap } });
@@ -513,8 +522,8 @@ pub fn runAll(gpa: Allocator, be: Backend) !void {
     try testRmsnorm(&h);
     try testRope(&h);
     try testElementwise(&h);
-    for ([_]DType{ .f32, .f16 }) |dtype| {
-        for ([_]u32{ 0, 5 }) |window| for ([_]f32{ 0, 20 }) |softcap| try testAttention(&h, dtype, window, softcap);
+    for ([_]DType{ .f32, .f16, .bf16, .q8_0, .q4_0 }) |dtype| {
+        for ([_]u32{ 0, 3, 5 }) |window| for ([_]f32{ 0, 20 }) |softcap| try testAttention(&h, dtype, window, softcap);
     }
     try testAttentionRejectsBadMeta(&h);
 }

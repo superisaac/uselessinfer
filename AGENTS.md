@@ -14,8 +14,11 @@ milestone box there when a milestone lands (one git commit per milestone).
 ```bash
 zig build                                   # build; add -Doptimize=ReleaseFast for real measurements
 zig build test                              # unit tests
+zig build test -Dtest-filter="name"         # only the tests whose name contains this (repeatable)
 zig build run -- <args>                     # run the CLI, e.g. -- inspect model.gguf
 zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 3 -t 8   # pp / tg throughput (llama-bench style)
+zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 5 -t 8 --parallel 8   # the engine with 8 requests at once (aggregate t/s)
+zig-out/bin/uselessinfer run -m MODEL.gguf -p "..." -n 64 --temp 0 --parallel 4     # 4 requests at once; --kv-* choose the cache
 zig build fmt-check                         # formatting check (CI); `zig build fmt` rewrites files
 zig build -Dtarget=x86_64-linux             # cross-compile check
 USELESSINFER_MODELS=<dir> zig build test    # also run tests that need real GGUF models (skipped when unset)

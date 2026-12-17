@@ -6,6 +6,7 @@
 const std = @import("std");
 const backend = @import("../backend/backend.zig");
 const tensor = @import("../core/tensor.zig");
+const kv_spec = @import("../kv/spec.zig");
 const Arch = @import("arch.zig").Arch;
 const HParams = @import("hparams.zig").HParams;
 const Weights = @import("weights.zig").Weights;
@@ -16,35 +17,70 @@ const KVLayer = backend.KVLayer;
 const Tensor = backend.Tensor;
 const Workspace = tensor.Workspace;
 
+/// Most KV groups a model may have.
+pub const max_groups = kv_spec.max_groups;
+
+/// What a step feeds to the layers of one KV group: where each token's K and V go, and what attention reads.
+pub const GroupInputs = struct {
+    /// Cache slot of each token in this group's cache.
+    slots: Tensor,
+    meta: AttnMeta,
+};
+
+/// The dimensions of a step's inputs, which fix how much workspace they take.
+pub const Shape = struct {
+    n_tok: u32,
+    n_seqs: u32,
+    /// How many tokens get logits.
+    n_logits: u32,
+    n_groups: u32 = 1,
+    /// Block table length (columns) of each group.
+    max_blocks: [max_groups]u32 = @splat(1),
+    /// Attention window of each group (0: all).
+    window: [max_groups]u32 = @splat(0),
+};
+
 /// The integer inputs of one step. They are allocated from the step workspace and filled in by
-/// the runner (uploaded, for backends with their own memory).
+/// the executor (uploaded, for backends with their own memory).
 pub const Batch = struct {
     n_tok: u32,
     /// How many tokens get logits (those listed in `logits_idx`).
     n_logits: u32,
     tokens: Tensor,
     pos: Tensor,
-    /// KV slot of each token.
-    slots: Tensor,
     logits_idx: Tensor,
-    meta: AttnMeta,
+    n_groups: u32,
+    groups: [max_groups]GroupInputs,
 
-    pub fn alloc(ws: *Workspace, n_tok: u32, n_seqs: u32, max_blocks: u32, n_logits: u32) error{WorkspaceFull}!Batch {
-        return .{
-            .n_tok = n_tok,
-            .n_logits = n_logits,
-            .tokens = try ws.alloc(.i32, &.{n_tok}),
-            .pos = try ws.alloc(.i32, &.{n_tok}),
-            .slots = try ws.alloc(.i32, &.{n_tok}),
-            .logits_idx = try ws.alloc(.i32, &.{n_logits}),
+    pub fn alloc(ws: *Workspace, s: Shape) error{WorkspaceFull}!Batch {
+        std.debug.assert(s.n_groups >= 1 and s.n_groups <= max_groups);
+        var b: Batch = .{
+            .n_tok = s.n_tok,
+            .n_logits = s.n_logits,
+            .tokens = try ws.alloc(.i32, &.{s.n_tok}),
+            .pos = try ws.alloc(.i32, &.{s.n_tok}),
+            .logits_idx = try ws.alloc(.i32, &.{s.n_logits}),
+            .n_groups = s.n_groups,
+            .groups = undefined,
+        };
+        for (b.groups[0..s.n_groups], 0..) |*g, i| g.* = .{
+            .slots = try ws.alloc(.i32, &.{s.n_tok}),
             .meta = .{
-                .n_seqs = n_seqs,
-                .q_start = try ws.alloc(.i32, &.{n_seqs + 1}),
-                .ctx_len = try ws.alloc(.i32, &.{n_seqs}),
-                .block_table = try ws.alloc(.i32, &.{ max_blocks, n_seqs }),
+                .n_seqs = s.n_seqs,
+                .q_start = try ws.alloc(.i32, &.{s.n_seqs + 1}),
+                .ctx_len = try ws.alloc(.i32, &.{s.n_seqs}),
+                .block_table = try ws.alloc(.i32, &.{ s.max_blocks[i], s.n_seqs }),
+                .window = s.window[i],
             },
         };
+        return b;
     }
+};
+
+/// The KV cache as the decoder sees it: one `KVLayer` per model layer, and which group's inputs each layer uses.
+pub const KVView = struct {
+    layers: []const KVLayer,
+    layer_group: []const u32,
 };
 
 /// The f32 working tensors of a step.
@@ -91,19 +127,41 @@ pub const Decoder = struct {
     w: *const Weights,
 
     /// Workspace bytes a step needs, measured by allocating from a workspace without memory.
-    pub fn workspaceBytes(d: Decoder, n_tok: u32, n_seqs: u32, max_blocks: u32, n_logits: u32) usize {
+    pub fn workspaceBytes(d: Decoder, s: Shape) usize {
         var ws: Workspace = .{ .buf = .{ .host = null, .len = std.math.maxInt(usize) } };
-        _ = Batch.alloc(&ws, n_tok, n_seqs, max_blocks, n_logits) catch unreachable;
-        _ = Activations.alloc(&ws, d.hp, d.w.n_vocab, n_tok, n_logits) catch unreachable;
+        _ = Batch.alloc(&ws, s) catch unreachable;
+        _ = Activations.alloc(&ws, d.hp, d.w.n_vocab, s.n_tok, s.n_logits) catch unreachable;
         return ws.peak;
+    }
+
+    /// The attention window of layer `l` (0: attends to everything), from the architecture's pattern.
+    pub fn layerWindow(d: Decoder, l: usize) u32 {
+        const n = d.arch.swa_pattern;
+        if (n == 0 or d.hp.sliding_window == 0) return 0;
+        if (n > 1 and (l + 1) % n == 0) return 0;
+        return d.hp.sliding_window;
+    }
+
+    /// What layer `l` needs from the KV cache.
+    pub fn kvSpec(d: Decoder, l: usize) kv_spec.KVSpec {
+        const hp = d.hp;
+        const window = d.layerWindow(l);
+        if (window == 0) return .{ .full = .{ .n_kv_heads = hp.n_head_kv, .dk = hp.head_dim, .dv = hp.head_dim_v } };
+        return .{ .sliding = .{ .n_kv_heads = hp.n_head_kv, .dk = hp.head_dim, .dv = hp.head_dim_v, .window = window } };
+    }
+
+    /// Fill `out` (one entry per layer) with `kvSpec`.
+    pub fn kvSpecs(d: Decoder, out: []kv_spec.KVSpec) void {
+        std.debug.assert(out.len == d.w.layers.len);
+        for (out, 0..) |*s, l| s.* = d.kvSpec(l);
     }
 
     /// Record the forward pass of `b`. With `b.n_logits > 0` the logits of the tokens in
     /// `b.logits_idx` end up in `a.logits` (`[n_vocab, n_logits]`).
-    pub fn forward(d: Decoder, cmd: *Cmd, a: Activations, kv: []const KVLayer, b: Batch) !void {
+    pub fn forward(d: Decoder, cmd: *Cmd, a: Activations, kv: KVView, b: Batch) !void {
         const hp = d.hp;
         const w = d.w;
-        std.debug.assert(kv.len == w.layers.len);
+        std.debug.assert(kv.layers.len == w.layers.len and kv.layer_group.len == w.layers.len);
         const q3 = a.q.reshape(&.{ hp.head_dim, hp.n_head, b.n_tok });
         const k3 = a.k.reshape(&.{ hp.head_dim, hp.n_head_kv, b.n_tok });
         const v3 = a.v.reshape(&.{ hp.head_dim_v, hp.n_head_kv, b.n_tok });
@@ -117,15 +175,16 @@ pub const Decoder = struct {
         const scale = 1 / @sqrt(@as(f32, @floatFromInt(hp.head_dim)));
 
         try cmd.getRows(a.x, w.token_embd, b.tokens);
-        for (w.layers, kv) |l, layer_kv| {
+        for (w.layers, kv.layers, kv.layer_group) |l, layer_kv, group| {
+            const inputs = b.groups[group];
             // attention block
             try cmd.rmsnorm(a.h, a.x, l.attn_norm, hp.rms_eps);
             try cmd.matmul(a.q, a.h, l.wq);
             try cmd.matmul(a.k, a.h, l.wk);
             try cmd.matmul(a.v, a.h, l.wv);
             try cmd.rope(q3, k3, b.pos, rope);
-            try cmd.kvWrite(layer_kv, k3, v3, b.slots);
-            try cmd.attention(a.attn, q3, layer_kv, b.meta, scale, 0);
+            try cmd.kvWrite(layer_kv, k3, v3, inputs.slots);
+            try cmd.attention(a.attn, q3, layer_kv, inputs.meta, scale, 0);
             try cmd.matmul(a.proj, a.attn, l.wo);
             try cmd.add(a.x, a.x, a.proj);
             // feed-forward block
@@ -144,9 +203,11 @@ pub const Decoder = struct {
     }
 };
 
-test "workspace measurement covers a real allocation" {
-    const hp: HParams = .{
-        .n_layer = 1,
+const testing = std.testing;
+
+fn testParams() HParams {
+    return .{
+        .n_layer = 6,
         .n_ctx_train = 0,
         .n_embd = 64,
         .n_ff = 96,
@@ -159,18 +220,68 @@ test "workspace measurement covers a real allocation" {
         .rope_base = 1e4,
         .rope_freq_scale = 1,
     };
+}
+
+test "workspace measurement covers a real allocation" {
+    var hp = testParams();
+    hp.n_layer = 1;
     var weights: Weights = undefined;
     weights.n_vocab = 40;
     const d: Decoder = .{ .hp = hp, .arch = &@import("arch/llama.zig").arch, .w = &weights };
-    const bytes = d.workspaceBytes(7, 1, 1, 1);
+    const shape: Shape = .{ .n_tok = 7, .n_seqs = 1, .n_logits = 1 };
+    const bytes = d.workspaceBytes(shape);
     var mem: [64 * 1024]u8 align(64) = undefined;
     var ws: Workspace = .{ .buf = .{ .host = &mem, .len = bytes } };
-    _ = try Batch.alloc(&ws, 7, 1, 1, 1);
+    _ = try Batch.alloc(&ws, shape);
     const a = try Activations.alloc(&ws, hp, 40, 7, 1);
-    try std.testing.expectEqual(bytes, ws.peak);
-    try std.testing.expectEqual(@as(usize, 64 * 7 * 4), a.x.nbytes());
+    try testing.expectEqual(bytes, ws.peak);
+    try testing.expectEqual(@as(usize, 64 * 7 * 4), a.x.nbytes());
     // One byte less must not fit.
     ws = .{ .buf = .{ .host = &mem, .len = bytes - 1 } };
-    _ = try Batch.alloc(&ws, 7, 1, 1, 1);
-    try std.testing.expectError(error.WorkspaceFull, Activations.alloc(&ws, hp, 40, 7, 1));
+    _ = try Batch.alloc(&ws, shape);
+    try testing.expectError(error.WorkspaceFull, Activations.alloc(&ws, hp, 40, 7, 1));
+}
+
+test "every group gets its own slots, tables and window" {
+    var mem: [64 * 1024]u8 align(64) = undefined;
+    var ws: Workspace = .{ .buf = .{ .host = &mem, .len = mem.len } };
+    var shape: Shape = .{ .n_tok = 5, .n_seqs = 2, .n_logits = 2, .n_groups = 2 };
+    shape.max_blocks[0] = 3;
+    shape.max_blocks[1] = 7;
+    shape.window[1] = 16;
+    const b = try Batch.alloc(&ws, shape);
+    try testing.expectEqual(@as(u32, 2), b.n_groups);
+    try testing.expect(b.groups[0].slots.off != b.groups[1].slots.off);
+    try testing.expectEqual(@as(u32, 3), b.groups[0].meta.block_table.ne[0]);
+    try testing.expectEqual(@as(u32, 7), b.groups[1].meta.block_table.ne[0]);
+    try testing.expectEqual(@as(u32, 2), b.groups[1].meta.block_table.ne[1]);
+    try testing.expectEqual(@as(u32, 0), b.groups[0].meta.window);
+    try testing.expectEqual(@as(u32, 16), b.groups[1].meta.window);
+}
+
+test "the architecture's pattern decides which layers slide" {
+    var weights: Weights = undefined;
+    weights.n_vocab = 40;
+    var hp = testParams();
+    const base: Arch = .{ .name = "t", .rope = .norm };
+    var plain = base;
+    // No pattern: the window in the file is ignored.
+    hp.sliding_window = 32;
+    var d: Decoder = .{ .hp = hp, .arch = &plain, .w = &weights };
+    for (0..6) |l| try testing.expectEqual(@as(u32, 0), d.layerWindow(l));
+    // Every layer, whatever the file says about a missing window.
+    plain.swa_pattern = 1;
+    for (0..6) |l| try testing.expectEqual(@as(u32, 32), d.layerWindow(l));
+    d.hp.sliding_window = 0;
+    for (0..6) |l| try testing.expectEqual(@as(u32, 0), d.layerWindow(l));
+    // gemma3-like: every third layer attends to everything.
+    d.hp.sliding_window = 32;
+    var third = base;
+    third.swa_pattern = 3;
+    d.arch = &third;
+    const want = [_]u32{ 32, 32, 0, 32, 32, 0 };
+    for (want, 0..) |w, l| try testing.expectEqual(w, d.layerWindow(l));
+    try testing.expect(d.kvSpec(0) == .sliding and d.kvSpec(2) == .full);
+    try testing.expectEqual(@as(u32, 24), d.kvSpec(2).shape().dk);
+    try testing.expectEqual(@as(u32, 32), d.kvSpec(1).window());
 }
