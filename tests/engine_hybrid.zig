@@ -16,6 +16,7 @@ const freeTraces = harness.freeTraces;
 const soloAll = harness.soloAll;
 const runEngine = harness.runEngine;
 const expectTraces = harness.expectTraces;
+const expectedHits = @import("engine_prefix.zig").expectedHits;
 
 /// The fixture is a llama model, which has no sliding layers. This one declares that every other layer slides, as gemma2
 /// does: layers 0 and 2 look at the last 5 positions, layers 1 and 3 at everything. Two cache groups.
@@ -119,4 +120,72 @@ test "a hybrid model squeezed into a small cache preempts in both groups and cha
 
 test "a hybrid model squeezed into a small cache preempts in both groups and changes nothing (GPU)" {
     try hybridPreempts(.metal);
+}
+
+/// Requests that share a prefix on a model whose sliding group keeps only the blocks inside the window. A block the full
+/// group still has may be gone from the window group, and the match then ends at a block whose window is whole: with the
+/// small pools the plan sizes, a request that continues the whole sequence of an earlier one (a second turn) finds the
+/// blocks at its end, and one that forks off near its start finds none of them.
+fn hybridPrefix(t: Target) !void {
+    const l = try t.load(gpa, hybrid.options, 1);
+    defer l.deinit();
+    var arch: lib.model.Arch = undefined;
+    const dec = hybrid.decoder(l, &arch);
+    const max_len = 48;
+    const start = [_]u32{ 3, 17, 5, 5, 39, 0, 12, 8, 21, 30, 2, 11, 1, 6 };
+    const first = [_]Job{.{ .prompt = &start, .params = .{ .max_tokens = 9 } }};
+    const reply = try soloAll(l.be, dec, &first, max_len, .{});
+    defer freeTraces(reply);
+    const turn = start ++ reply[0].tokens.items[0..9].* ++ [_]u32{ 4, 5 };
+    const forked = start[0..10].* ++ [_]u32{ 25, 26, 27, 28, 29 };
+    const jobs = [_]Job{
+        first[0],
+        .{ .prompt = &turn, .params = .{ .max_tokens = 6 } },
+        .{ .prompt = &forked, .params = .{ .max_tokens = 6 } },
+        .{ .prompt = &start, .params = .{ .max_tokens = 4 } },
+    };
+    const want = try soloAll(l.be, dec, &jobs, max_len, .{});
+    defer freeTraces(want);
+    const ample = expectedHits(3, &jobs, want);
+    const Case = struct { seqs: u32, chunk: u32, kv: lib.kv.KVConfig };
+    const cases = [_]Case{
+        // Pools as the plan sizes them.
+        .{ .seqs = 1, .chunk = 4, .kv = .{ .block_size = 3, .prefix_cache = true, .budget = .{ .bytes = 1 << 30 } } },
+        // Pools that forget nothing: the same hits as a model without a window.
+        .{ .seqs = 1, .chunk = 4, .kv = .{ .block_size = 3, .prefix_cache = true, .budget = .{ .n_blocks = 100 } } },
+        .{ .seqs = 1, .chunk = 64, .kv = .{ .block_size = 3, .prefix_cache = true, .budget = .{ .n_blocks = 100 } } },
+        // Several at once in a cache too tight for them.
+        .{ .seqs = 3, .chunk = 64, .kv = .{ .block_size = 3, .prefix_cache = true, .budget = .{ .n_blocks = 16 } } },
+    };
+    for (cases, 0..) |c, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const run = try runEngine(l.be, dec, &jobs, .{
+            .max_num_seqs = c.seqs,
+            .max_num_batched_tokens = c.chunk,
+            .max_model_len = max_len,
+            .kv = c.kv,
+        }, &.{});
+        defer run.deinit();
+        try testing.expectEqual(@as(usize, 2), run.n_groups);
+        try expectTraces(want, run.traces, dec.w.n_vocab, t.batchTol());
+        switch (i) {
+            0 => {
+                // The second turn takes the 7 full blocks its predecessor computed (22 tokens), 21 of them; the forked
+                // request and the repeated one find at most what the window group still has.
+                try testing.expect(run.stats.prefix_hit_tokens >= 21);
+                try testing.expect(run.stats.prefix_hit_tokens <= ample);
+            },
+            1, 2 => try testing.expectEqual(@as(u64, ample), run.stats.prefix_hit_tokens),
+            else => try testing.expect(run.stats.preemptions > 0),
+        }
+    }
+    try testing.expect(ample > 21);
+}
+
+test "a hybrid model shares prefix blocks of both groups, whatever the window group still holds" {
+    try hybridPrefix(.cpu);
+}
+
+test "a hybrid model shares prefix blocks of both groups, whatever the window group still holds (GPU)" {
+    try hybridPrefix(.metal);
 }

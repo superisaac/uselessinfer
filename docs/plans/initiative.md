@@ -124,8 +124,8 @@ uselessinfer/
 ├── build.zig, build.zig.zon       # -Dmetal -Dsimd -Dcuda; steps: run / test / fmt / fmt-check
 ├── src/
 │   ├── root.zig                   # library entry
-│   ├── main.zig                   # CLI dispatcher: inspect | run | tokenize | (bench | serve later)
-│   ├── cli/                       # args.zig (option parsing), run.zig, tokenize.zig; bench.zig / serve.zig later
+│   ├── main.zig                   # CLI dispatcher: inspect | run | tokenize | bench | serve
+│   ├── cli/                       # args.zig (option parsing), run.zig, tokenize.zig, bench.zig, serve.zig
 │   ├── core/                      # dtype, tensor (Buffer / Tensor / Workspace), diag (loader error text)
 │   ├── gguf/                      # file (mmap + parse), inspect, writer (test fixtures only); split shards later (M5)
 │   ├── quant/                     # formats (registry + Format), q8_0, q4_0, q6_k, q4_k, ...
@@ -147,13 +147,14 @@ uselessinfer/
 │   │   ├── kv.zig                 # aggregator
 │   │   ├── store.zig              # device-side K/V buffers (via backend.alloc) and KVLayer views
 │   │   ├── spec.zig               # KVSpec / KVConfig / the plan: groups, block counts, budget (M3)
-│   │   ├── block_pool.zig         # free queue + ref counts (M3); the hash index comes with the prefix cache (M6)
-│   │   ├── manager.zig            # block tables, slot mapping, window freeing (M3); prefix matching (M6)
-│   │   └── tier.zig               # RAM hot tier / SSD cold tier (M6)
-│   ├── engine/                    # runner, sampler (M1); executor, request, scheduler, engine (M3)
-│   ├── tokenizer/                 # bpe, pretok, unicode tables, chat templates; spm later
-│   └── server/                    # http, openai (M6)
-├── tools/                         # compare_llama.py (inspect / tokenize), compare_generate.py (logits / greedy text), gen_unicode.py
+│   │   ├── block_pool.zig         # free queue + ref counts + the hash a cached block keeps (M3, M6)
+│   │   ├── manager.zig            # block tables, slot mapping, window freeing (M3); `take`, the place a cached block is recycled (M6)
+│   │   ├── prefix.zig, cache.zig  # the hash chain; PrefixCache: index, attach, register, evict, flush (M6)
+│   │   └── tier.zig, lru.zig      # RAM hot tier / SSD cold tier, and the LRU map under them (M6)
+│   ├── engine/                    # runner, sampler (M1); executor, request, scheduler, engine (M3); fingerprint (M6)
+│   ├── tokenizer/                 # bpe, pretok, unicode tables, chat templates, stop strings; spm later
+│   └── server/                    # api (wire format), service (the engine thread), http, server (listener) (M6)
+├── tools/                         # compare_llama.py (inspect / tokenize), compare_generate.py (logits / greedy text), gen_unicode.py, bench_server.py (TTFT), openai_sdk_check.py
 ├── tests/                         # ref_ops + ref_model (f64 oracles), conformance (per backend), model_e2e, engine_e2e (+ engine_harness)
 ├── bench/
 └── docs/plans/initiative.md
@@ -441,6 +442,17 @@ pub const Block = struct {
 - **Hybrid attention.** In M3 each `KVGroup` gets its own BlockPool with capacity split proportionally to its token budget. vLLM's "unified page size, one shared pool" is a later optimization. For prefix hits across groups we take the intersection of the per-group hits (vLLM's full + X approach).
 - **SSD block files.** One file per block (all layers' K/V), sharded into directories by hash. The header carries a magic number, version, a **model fingerprint** (hash of architecture + shapes + dtypes, so a different model or quantization can never produce a false hit), `block_size`, KV dtypes, token ids and a payload checksum. At startup the directory is scanned to rebuild the index, and LRU eviction enforces the size cap. Compatibility with oMLX's safetensors block files is not a goal.
 
+- **As built (M6).** The hash index of a group is a bucket array chained through the blocks (no allocation, no tombstones); a
+  cached block also records its parent hash and its tokens, and a hit needs both to match, so the whole prefix is equal and not
+  only its hash. A group with a window needs only the blocks the next token can see (the match is the longest prefix every group
+  can supply). The pool recycles a block through `Manager.take`, where the cache saves it to the tiers and forgets it; blocks
+  are hashed when they become full (after the step that filled them) and marked dirty for the persistent tier, which gets them
+  when they are evicted, when the engine is idle and when it is destroyed. Files are `<dir>/<fingerprint>/<hh>/<hash>-g<group>.bin`
+  (one file per block and group, not per block: the groups have different layers), with a header of 88 bytes, the token ids
+  and the payload; the fingerprint (architecture, hyperparameters, tensor types and shapes, 12 KiB sampled from each tensor,
+  cache layout) names a directory per model, so models that share a directory keep apart, and the size limit counts one
+  model's files. Details and measurements: `docs/plans/m6-cache-server.md`.
+
 **KV memory estimate:** `bytes/token = sum_layers n_kv_heads * (dk * sizeof(K) + dv * sizeof(V))`.
 
 | Model | f16 | q8_0 (≈ ×0.53) | q4_0 (≈ ×0.28) |
@@ -467,7 +479,7 @@ pub const AttnMeta = struct {
 ```
 
 - **Sampler** (on the CPU at first): greedy, temperature, top-k, top-p, min-p, repetition / presence / frequency penalties, seed, logprobs. Later: GPU sampling, grammar / JSON constraints, speculative decoding.
-- **Threading.** The engine runs the `step()` loop on one thread; server threads submit requests through an MPSC queue and read tokens through a per-request SPSC ring. Asynchronous Metal submission lets the CPU prepare the next step early (the idea behind vLLM's async scheduling, after M6).
+- **Threading.** The engine runs the `step()` loop on one thread; server threads submit requests through an MPSC queue and read tokens through a per-request SPSC ring. Asynchronous Metal submission lets the CPU prepare the next step early (the idea behind vLLM's async scheduling, after M6). **As built (M6):** one mutex and two conditions instead of ring buffers (`server/service.zig`): connection threads queue a `Job` and wait for batches of events, the engine thread runs `step` with the mutex released, and a client that leaves cancels its job, which the engine drops.
 - **`EngineConfig`:** `max_num_seqs`, `max_num_batched_tokens`, `max_model_len`, `kv: KVConfig`, `threads`, `backend`.
 
 ### 6.11 Tokenizer and Chat Templates
@@ -475,8 +487,8 @@ pub const AttnMeta = struct {
 - Both local models use `tokenizer.ggml.model = gpt2` (byte-level BPE), with `pre` = `olmo` / `smollm`. **First batch:** byte-level BPE + hand-written pre-tokenizer state machines selected by `tokenizer.ggml.pre` (gpt2 / olmo / smollm / qwen2 / llama3) + Unicode L / N category tables (`tools/gen_unicode.py` generates compact range tables, because the Zig standard library has no regex). **Second batch:** SPM (`llama`). WordPiece is not planned.
 - **As built (M1).** `src/tokenizer/`: `bpe.zig` (byte-to-unicode map, merge ranks, a linked list plus a heap per pre-token), `pretok.zig` (hand-coded matchers for the four regex families `gpt2` / `smollm` / `qwen2` / `llama3`, chosen through a name table over `tokenizer.ggml.pre`: `olmo` and `mpt` are gpt2, `starcoder` and `refact` are smollm, `llama-bpe` is llama3), `utf8.zig` (llama.cpp's validity rules before pre-tokenizing, and `Utf8Stream` for streaming detokenization), `unicode_tables.zig` (generated from Python's `unicodedata`; the 4302 letters and 80 digits that Unicode 16.0 added are held back because llama.cpp's tables predate them, and `gen_unicode.py --compare` proves that nothing else differs), `chat.zig` (ChatML only). `uselessinfer tokenize` exposes the tokenizer on its own. A model whose `tokenizer.ggml.model` is not `gpt2` (SPM: Llama 2, Mistral) fails with `UnsupportedTokenizer`; `run --prompt-ids` still works for it.
 - BOS / EOS / `add_bos` behavior follows the GGUF metadata; `llama-tokenize` is the gold standard for diffing (`tools/compare_llama.py tokenize`).
-- **Chat templates.** First, recognize and hard-code common formats (ChatML / Llama3 / Mistral, ...) by template substring, as llama.cpp does; a mini-Jinja subset comes later. **As built (M1):** only ChatML is recognized (the template text contains `<|im_start|>`); any other template means "no chat format" and `run --chat` says so. The template is recognized, not interpreted, so what a Jinja program would add is missing: SmolLM2's template injects a default system message when none is given, and ours does not (pass `--system`).
-- Streaming detokenization must handle UTF-8 sequences that straddle token boundaries, and stop strings.
+- **Chat templates.** First, recognize and hard-code common formats (ChatML / Llama3 / Mistral, ...) by template substring, as llama.cpp does; a mini-Jinja subset comes later. **As built (M1):** only ChatML is recognized (the template text contains `<|im_start|>`); any other template means "no chat format" and `run --chat` says so. The template is recognized, not interpreted, so what a Jinja program would add is missing: SmolLM2's template injects a default system message when none is given, and ours does not (pass `--system`). **As built (M6):** the default system message is read out of the template text and written when a conversation has none; the OLMo format (OLMoE instruct) and Llama 3's were added, and a conversation that ends with an assistant message is left open for the model to continue; Mistral's `[INST]` formats need SentencePiece and are not there. The output is the text `llama-server /apply-template` renders from the same template, checked on SmolLM2 and OLMoE down to the token ids of `llama-tokenize`; the formatted prompt has its BOS where the template puts it and is tokenized without another.
+- Streaming detokenization must handle UTF-8 sequences that straddle token boundaries, and stop strings. **As built (M6):** `tokenizer/stop.zig` holds back the longest tail of the text that could still become a stop string; the server applies it to the detokenized text and cancels the request when one completes.
 
 ### 6.12 CLI and Server
 
@@ -490,7 +502,7 @@ uselessinfer bench -m model.gguf -p 512 -n 128         # same methodology as lla
 uselessinfer serve -m model.gguf --port 8000           # M6
 ```
 
-Server (M6): `std.http.Server` implementing `/v1/chat/completions`, `/v1/completions` (SSE streaming), `/v1/models`, `/health`, `/metrics`. Multi-model LRU residency / TTL / memory guard (the idea behind oMLX's EnginePool) goes to M7.
+Server (M6): `std.http.Server` implementing `/v1/chat/completions`, `/v1/completions` (SSE streaming), `/v1/models`, `/health`, `/metrics`. Multi-model LRU residency / TTL / memory guard (the idea behind oMLX's EnginePool) goes to M7. **As built (M6):** `serve` binds 127.0.0.1:8000 by default, one thread per connection with keep-alive, requests tokenized on the connection thread, the engine on a thread of its own; the prefix cache is on by default there; SIGINT and SIGTERM stop it with the cache saved to the persistent tier. See the next section for what the API accepts and `docs/plans/m6-cache-server.md` for the rest.
 
 ---
 
@@ -560,7 +572,7 @@ llama-bench -m MODEL.gguf -p 512 -n 128 -r 2 -ngl 0,99 -t 8 -o md   # ngl 0 = CP
 | M3 | Engine core + KV options | M1 | 2–3 wk | [x] |
 | M4 | Metal backend | M1 (parallel with M3) | 3–4 wk | [x] |
 | M5 | MoE | M3, M4 | 2 wk | [x] |
-| M6 | Prefix cache + tiering + serving | M3, M5 | 2–3 wk | [ ] |
+| M6 | Prefix cache + tiering + serving | M3, M5 | 2–3 wk | [x] |
 | M7 | Extension pool (as needed) | - | - | [ ] |
 
 ### M0 Scaffolding
@@ -632,7 +644,7 @@ uselessinfer run -m SmolLM2-135M-Instruct-Q8_0.gguf -p "The capital of France is
 - **Structure.** `kv/spec.zig` turns the layers' `KVSpec`s and a `KVConfig` into a plan (layers with an equal spec share one pool and one block table, up to four groups, so hybrid sliding/full models work; paged or contiguous; K and V types f32, f16, bf16, q8_0 or q4_0 separately; a budget as a fraction, bytes or a block count), `block_pool.zig` and `manager.zig` do the accounting, `engine/executor.zig` runs one batch of any mix of sequences, `Runner` is now a one-sequence contiguous manager over it, and `request.zig`, `scheduler.zig` and `engine.zig` add requests, vLLM-style scheduling (no prefill/decode phases, chunked prefill, preemption by recompute) and the engine's `step`. The sampler has min-p, the three penalties and logprobs. The `Backend` interface did not change.
 - **Batching is invisible.** A request gives the same tokens and the same logits, bit for bit, alone or among others, with any chunking, layout, cache type, window or thread count, and after being preempted and recomputed. The tests compare bits without a tolerance (`tests/engine_e2e.zig`: 200 configurations, preemption on four pools, a hybrid model against the f64 oracle, random workloads, SmolLM2 with 4 concurrent requests); deliberately broken `trim`, preemption and q4_0 rounding were caught.
 - **Speed (SmolLM2 Q8_0, M2 Max, 8 threads, ReleaseFast).** Single stream: runner pp512 1809 / tg128 330 t/s, engine 1835 / 319, the same as M2 in alternating runs of both builds. 8 concurrent requests: 991 t/s aggregate, 3.1x one request (3.06 to 3.13 over four alternating rounds): the 3x target is met with a small margin; the matmul amortizes the batch, `act_mul` and the per-request sampling do not, and thread hand-off (about 10 us per parallel region) is what makes finer chunks no help. Paged against contiguous: no measurable overhead (1 to 2% noise). A q8_0 or q4_0 cache costs 23 to 24% of the 8-request throughput (the attention over it is the scalar reference).
-- **Deviations from the draft.** No reserved null block (a released table entry is written as 0; entries outside the attended range may hold anything); no copy-on-write (only full blocks are shared, by the prefix cache); the hash index and prefix matching moved to M6; `Budget.fraction` is a fraction of the memory for the KV cache alone, and byte and fraction budgets never allocate more than the sequences can use; stop strings wait for M6 (they need text), stop tokens are reported with `finish = .stop`; `Arch.swa_pattern` says which layers slide and `KVConfig.window` is a lossy override; `run` and `bench` gained `--parallel` and the `--kv-*` options.
+- **Deviations from the draft.** No reserved null block (a released table entry is written as 0; entries outside the attended range may hold anything); no copy-on-write (only full blocks are shared, by the prefix cache); the hash index and prefix matching moved to M6; `Budget.fraction` is a fraction of the memory for the KV cache alone, and byte and fraction budgets never allocate more than the sequences can use; stop strings wait for M6 (they need text; done there), stop tokens are reported with `finish = .stop`; `Arch.swa_pattern` says which layers slide and `KVConfig.window` is a lossy override; `run` and `bench` gained `--parallel` and the `--kv-*` options.
 
 ### M4 Metal Backend
 
@@ -667,6 +679,18 @@ uselessinfer run -m SmolLM2-135M-Instruct-Q8_0.gguf -p "The capital of France is
 
 - **Scope:** hash-chain prefix cache; RAM / SSD tiering; HTTP server (OpenAI-compatible, SSE); chat-template polish; `/metrics`.
 - **Acceptance:** the M6 targets in §8; the SSD cache still hits after a restart; both `curl` and the OpenAI SDK work.
+
+**As built (M6).** The scope landed on both backends and the three §8 targets are met on this machine with margin; the real OpenAI SDK
+was not run (the package is not installed here: `tools/openai_sdk_check.py` runs it against a server wherever it is), and Mistral's chat
+formats stayed out (they need SentencePiece). Everything is in `docs/plans/m6-cache-server.md` section 7; in short:
+
+- **Structure.** `kv/cache.zig` (`PrefixCache` over the manager and the pools), `kv/tier.zig` + `kv/lru.zig` (RAM tier and files), `engine/fingerprint.zig`, `tokenizer/stop.zig`, the chat formats in `tokenizer/chat.zig`, `server/` (`api`, `service`, `http`, `server`), `cli/serve.zig`, the `--prefix-cache` / `--kv-ram-tier` / `--kv-ssd-dir` / `--kv-ssd-max-size` options of `run`, `bench` and `serve`, `fixture.Options.tokenizer`, `tools/bench_server.py`.
+- **Targets (SmolLM2-135M Q8_0 and OLMoE-1B-7B q4_0, M2 Max, ReleaseFast).** TTFT of a second request that shares a ~2k-token system prompt: SmolLM2 CPU 2098 to 42.6 ms (-98.0%), SmolLM2 Metal 181.9 to 16.9 ms (-90.7%), OLMoE Metal 1491 to 41.0 ms (-97.2%); target -80%. A 4.5k-token prefix after a real restart of the server, read back from the files instead of recomputed: SmolLM2 CPU 8116 to 127.6 ms, Metal 483.0 to 78.2 ms, OLMoE Metal 3406 to 354.4 ms (the files were in the page cache; cold-disk reads were not measured).
+- **Correctness.** A request that finds a cached prefix gives, on the CPU, the same tokens and logits bit for bit as alone on the single-stream runner (cache types, block sizes 1 to 16, chunking, preemption, salts, hybrid models, RAM tier, files after a restart); on Metal within the batching tolerance. A model-based random test (every live block holds the contents of its own prefix) covers full and window groups, preemption and a tier. Chat prompts equal llama.cpp's in token ids; the greedy answers of the server equal llama-server's on 5 of 8 requests (SmolLM2 3 of 5, OLMoE 2 of 3), the rest diverging at near-ties that the plain `run --chat` reproduces.
+- **Mutation checks.** 34 mutants of the cache, tiers, scheduler hooks, chat formats, stop matcher and fingerprint: 33 caught, one equivalent; the first run found four missing tests, now written (`docs/plans/m6-cache-server.md` 7.2).
+- **What mattered.** Making the index chains of block ids instead of a hash map (a map with removals gets slower and slower: tombstones); checking parent and tokens, not the hash alone; the window-aware match (with the small pools a window group gets, a second turn would never hit otherwise); keeping the engine thread out of the connection threads' way (`step` runs without the mutex) and writing blocks to files when idle; a directory per model, found by a restart test in which a second model overwrote the first one's files.
+- **Deviations from the draft.** No Mistral template; writes to files are synchronous on the engine thread (evictions and idle rounds), not asynchronous; the size limit is per model; the fingerprint samples 12 KiB of each weight tensor; `n` above 1, tools and JSON response formats are refused; `serve` has no authentication, TLS or connection timeouts.
+- **Size budget (§3, item 8).** `src/` without `test "..."` blocks and without the `*_tests.zig` files: 15.8k lines of core Zig, 12.7k without comments and blank lines (M5: 12.6k and 10.0k). The soft limit of about 10k is passed by 58% counting comments and 27% without; M6 added 2.8k (the server 1.8k, the cache and tiers 1.1k, less what moved into tests). Three files are over 500 lines: `server/api.zig` (518) and the test files `kv/cache_tests.zig` (566) and `tests/server_e2e.zig` (502).
 
 ### M7 Extension Pool (as needed, unscheduled)
 

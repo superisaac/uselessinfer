@@ -11,6 +11,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Manager = @import("../kv/manager.zig").Manager;
+const PrefixCache = @import("../kv/cache.zig").PrefixCache;
+const Chain = @import("../kv/cache.zig").Chain;
 const request = @import("request.zig");
 
 const Request = request.Request;
@@ -34,12 +36,20 @@ pub const Stats = struct {
     /// Most tokens in one step, and most requests running at once.
     peak_tokens: u32 = 0,
     peak_running: u32 = 0,
+    /// The prefix cache, per admission: admissions that looked for a cached prefix, those that found one, and the
+    /// tokens they had (preempted requests count all their tokens) and the tokens found.
+    prefix_lookups: u64 = 0,
+    prefix_hits: u64 = 0,
+    prefix_tokens: u64 = 0,
+    prefix_hit_tokens: u64 = 0,
 };
 
 pub const Scheduler = struct {
     gpa: Allocator,
     cfg: Config,
     mgr: *Manager,
+    /// Set when the engine has a prefix cache: admission starts a request after the cached part of its tokens.
+    cache: ?*PrefixCache = null,
     waiting: std.Deque(*Request),
     /// In admission order; the last one is the preemption victim.
     running: std.ArrayList(*Request),
@@ -107,16 +117,27 @@ pub const Scheduler = struct {
         // A step that had to preempt does not admit anyone: the blocks it freed are for the requests that are running.
         while (!preempted and budget > 0 and s.running.items.len < s.cfg.max_num_seqs) {
             const req = s.waiting.front() orelse break;
-            const n_new = @min(req.pending(), budget);
             const seq = s.mgr.open() orelse break;
-            if (!s.mgr.canGrow(seq, n_new)) {
+            // The cached start of the tokens (if the engine has a prefix cache) is not computed again.
+            const chain: Chain = if (s.cache) |c| c.attach(seq, req.tokens.items, req.salt_hash) else .{ .hash = req.salt_hash };
+            const cached = chain.blocks * s.mgr.cfgs[0].block_size;
+            const n_new = @min(req.pending() - cached, budget);
+            if (!s.mgr.canGrow(seq, cached + n_new)) {
                 s.mgr.close(seq);
                 break; // first come, first served: the head blocks the queue
             }
-            s.mgr.grow(seq, n_new) catch unreachable;
+            s.mgr.grow(seq, cached + n_new) catch unreachable;
             _ = s.waiting.popFront();
             req.seq = seq;
             req.status = .running;
+            req.n_computed = cached;
+            req.chain = chain;
+            if (s.cache != null) {
+                s.stats.prefix_lookups += 1;
+                s.stats.prefix_hits += @intFromBool(cached > 0);
+                s.stats.prefix_tokens += req.tokens.items.len;
+                s.stats.prefix_hit_tokens += cached;
+            }
             s.running.appendAssumeCapacity(req);
             s.entries.appendAssumeCapacity(.{ .req = req, .n_new = n_new });
             budget -= n_new;
@@ -148,10 +169,12 @@ pub const Scheduler = struct {
         s.stats.preemptions += 1;
     }
 
-    /// The step ran: its tokens are in the cache now.
+    /// The step ran: its tokens are in the cache now, and the blocks they filled become findable by other requests.
     pub fn advance(s: *Scheduler, entries: []const Entry) void {
-        _ = s;
-        for (entries) |e| e.req.n_computed += e.n_new;
+        for (entries) |e| {
+            e.req.n_computed += e.n_new;
+            if (s.cache) |c| c.register(e.req.seq.?, e.req.tokens.items, e.req.n_computed, &e.req.chain);
+        }
     }
 
     /// A running request is done: release its blocks and take it off the queue (the caller destroys it).
@@ -191,6 +214,7 @@ const GroupConfig = @import("../kv/manager.zig").GroupConfig;
 /// A scheduler over a small cache and requests whose tokens are all 0 (there is no model).
 const Rig = struct {
     mgr: *Manager,
+    cache: ?*PrefixCache = null,
     sched: Scheduler,
     reqs: std.ArrayList(*Request) = .empty,
     max_model_len: u32 = 64,
@@ -205,6 +229,7 @@ const Rig = struct {
     }
 
     fn deinit(r: *Rig) void {
+        if (r.cache) |c| c.destroy();
         for (r.reqs.items) |q| q.destroy();
         r.reqs.deinit(testing.allocator);
         r.sched.deinit();
@@ -322,6 +347,34 @@ test "the youngest running request is preempted when the cache is full, and reco
     try testing.expect(!r.sched.hasWork());
     try testing.expectEqual(@as(u32, 8), b.nOutput());
     try testing.expectEqual(@as(u32, 6), r.mgr.freeBlocks(0));
+}
+
+test "a request admitted behind a cached prefix starts after it, with the hash chain of that prefix" {
+    var r = try Rig.init(&.{pool(16, 0)}, 1, 64);
+    defer r.deinit();
+    r.cache = try PrefixCache.create(testing.allocator, r.mgr, null);
+    r.sched.cache = r.cache;
+    // Ten tokens make two full blocks of 4; once the first request has run, both are cached.
+    const first = try r.submit(10, 1);
+    while (r.sched.hasWork()) _ = try r.step();
+    try testing.expectEqual(@as(u32, 1), first.nOutput());
+    try testing.expectEqual(@as(u64, 0), r.sched.stats.prefix_hit_tokens);
+    try r.cache.?.verify();
+    // The second asks for the same ten tokens: 8 of them are found, and only the last 2 are computed.
+    const second = try r.submit(10, 1);
+    const entries = try r.sched.schedule();
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqual(@as(u32, 8), second.n_computed);
+    try testing.expectEqual(@as(u32, 2), entries[0].n_new);
+    try testing.expectEqual(@as(u32, 2), second.chain.blocks);
+    try testing.expectEqual(@as(u64, 8), r.sched.stats.prefix_hit_tokens);
+    try testing.expectEqual(@as(u64, 2), r.sched.stats.prefix_lookups);
+    try testing.expectEqual(@as(u64, 1), r.sched.stats.prefix_hits);
+    try r.mgr.verify();
+    // The step ran: the two tokens it computed do not fill a block, so the chain has not moved.
+    r.sched.advance(entries);
+    try testing.expectEqual(@as(u32, 2), second.chain.blocks);
+    try r.cache.?.verify();
 }
 
 test "the head of the queue blocks the ones behind it" {

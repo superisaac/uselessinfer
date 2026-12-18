@@ -7,6 +7,7 @@ const gguf = @import("../gguf/gguf.zig");
 const quant = @import("../quant/formats.zig");
 const backend = @import("../backend/backend.zig");
 const cpu = @import("../backend/cpu/cpu.zig");
+const bpe = @import("../tokenizer/bpe.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const DType = @import("../core/dtype.zig").DType;
 const arch_mod = @import("arch.zig");
@@ -48,7 +49,56 @@ pub const Options = struct {
     expert_weights_norm: ?bool = null,
     expert_weights_scale: f32 = 1,
     seed: u64 = 1,
+    /// Give the file a byte-level BPE tokenizer (`tokenizer_vocab` entries: the 256 bytes, three special tokens and two
+    /// merges; the vocabulary of the model grows to at least that), and this chat template when it is not empty.
+    tokenizer: bool = false,
+    chat_template: []const u8 = "",
 };
+
+/// Entries of the fixture tokenizer: ids 0 .. 255 are the bytes, then these.
+pub const tokenizer_vocab = 261;
+pub const tok_eot = 256; // <|endoftext|>, BOS
+pub const tok_im_start = 257;
+pub const tok_im_end = 258; // EOS
+pub const tok_th = 259; // merge of "t" and "h"
+pub const tok_the = 260; // merge of "th" and "e"
+
+fn addTokenizer(gpa: Allocator, w: *gguf.Writer, n_vocab: u32, chat_template: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const texts = try arena.alloc([]const u8, n_vocab);
+    const types = try arena.alloc(i32, n_vocab);
+    for (0..256) |b| {
+        const buf = try arena.create([2]u8);
+        texts[b] = bpe.mappedChar(@intCast(b), buf);
+        types[b] = 1;
+    }
+    const specials = [_]struct { text: []const u8, ty: i32 }{
+        .{ .text = "<|endoftext|>", .ty = 3 },
+        .{ .text = "<|im_start|>", .ty = 3 },
+        .{ .text = "<|im_end|>", .ty = 3 },
+        .{ .text = "th", .ty = 1 },
+        .{ .text = "the", .ty = 1 },
+    };
+    for (specials, 256..) |sp, i| {
+        texts[i] = sp.text;
+        types[i] = sp.ty;
+    }
+    for (tokenizer_vocab..n_vocab) |i| {
+        texts[i] = try std.fmt.allocPrint(arena, "<unused{d}>", .{i});
+        types[i] = 5;
+    }
+    try w.addString("tokenizer.ggml.model", "gpt2");
+    try w.addString("tokenizer.ggml.pre", "gpt2");
+    try w.addStringArray("tokenizer.ggml.tokens", texts);
+    try w.addI32Array("tokenizer.ggml.token_type", types);
+    try w.addStringArray("tokenizer.ggml.merges", &.{ "t h", "th e" });
+    try w.addU32("tokenizer.ggml.bos_token_id", tok_eot);
+    try w.addU32("tokenizer.ggml.eos_token_id", tok_im_end);
+    try w.addBool("tokenizer.ggml.add_bos_token", false);
+    if (chat_template.len > 0) try w.addString("tokenizer.chat_template", chat_template);
+}
 
 /// The `{arch}.{suffix}` key.
 fn key(buf: []u8, arch: []const u8, suffix: []const u8) []const u8 {
@@ -92,13 +142,16 @@ pub fn tinyLlama(gpa: Allocator, o: Options) ![]u8 {
         if (o.expert_weights_scale != 1) try w.addF32(key(&kb, o.arch, "expert_weights_scale"), o.expert_weights_scale);
     }
 
+    const n_vocab = if (o.tokenizer) @max(o.n_vocab, tokenizer_vocab) else o.n_vocab;
+    if (o.tokenizer) try addTokenizer(gpa, &w, n_vocab, o.chat_template);
+
     var prng = std.Random.DefaultPrng.init(o.seed);
     var m: Maker = .{ .w = &w, .gpa = gpa, .rng = prng.random(), .dtype = o.dtype };
     defer m.deinit();
 
-    try m.matrix("token_embd.weight", o.n_embd, o.n_vocab, 0.5);
+    try m.matrix("token_embd.weight", o.n_embd, n_vocab, 0.5);
     try m.norm("output_norm.weight", o.n_embd);
-    if (o.untied) try m.matrix("output.weight", o.n_embd, o.n_vocab, 1 / @sqrt(@as(f32, @floatFromInt(o.n_embd))));
+    if (o.untied) try m.matrix("output.weight", o.n_embd, n_vocab, 1 / @sqrt(@as(f32, @floatFromInt(o.n_embd))));
     const q_dim = o.n_head * o.head_dim;
     const kv_dim = o.n_head_kv * o.head_dim;
     for (0..o.n_layer) |l| {
@@ -399,4 +452,24 @@ test "the fixture can have shared experts, dense leading layers, and a per-head 
     try std.testing.expectEqual(@as(u32, 2), f.getInt(u32, "qwen3moe.expert_shared_count").?);
     try std.testing.expectEqual(false, f.getBool("qwen3moe.expert_weights_norm").?);
     try std.testing.expectEqual(@as(f32, 2.5), f.getFloat("qwen3moe.expert_weights_scale").?);
+}
+
+test "the fixture can carry a tokenizer that encodes, merges and decodes bytes" {
+    const tokenizer = @import("../tokenizer/tokenizer.zig");
+    const l = try Loaded.init(std.testing.allocator, .{ .tokenizer = true, .chat_template = "<|im_start|>{{ x }}" }, .{});
+    defer l.deinit();
+    try std.testing.expectEqual(@as(u32, tokenizer_vocab), l.model.nVocab());
+    var tok = try tokenizer.Tokenizer.init(std.testing.allocator, &l.file);
+    defer tok.deinit();
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(std.testing.allocator);
+    try tok.encode(std.testing.allocator, "the hat<|im_end|>", .{}, &ids);
+    // The id of a byte is the byte: "the" merges into one token, " hat" stays four (no merge applies to "h", "a", "t").
+    try std.testing.expectEqualSlices(u32, &.{ tok_the, ' ', 'h', 'a', 't', tok_im_end }, ids.items);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(std.testing.allocator);
+    for (ids.items) |id| try tok.appendTokenBytes(std.testing.allocator, id, &bytes);
+    try std.testing.expectEqualStrings("the hat<|im_end|>", bytes.items);
+    try std.testing.expect(tok.isEog(tok_im_end) and !tok.isEog(tok_the));
+    try std.testing.expectEqualStrings("<|im_start|>{{ x }}", l.file.getString("tokenizer.chat_template").?);
 }

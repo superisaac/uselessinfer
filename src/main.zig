@@ -3,6 +3,7 @@ const std = @import("std");
 const uselessinfer = @import("uselessinfer");
 const bench = @import("cli/bench.zig");
 const run = @import("cli/run.zig");
+const serve = @import("cli/serve.zig");
 const tokenize = @import("cli/tokenize.zig");
 
 const usage =
@@ -44,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
         .run => try run.main(init, out, args[2..]),
         .tokenize => try tokenize.main(init, out, args[2..]),
         .bench => try bench.main(init, out, args[2..]),
-        else => fail("'{s}' is not implemented yet (see docs/plans/initiative.md)", .{@tagName(cmd)}, 1),
+        .serve => try serve.main(init, out, args[2..]),
     }
 }
 
@@ -70,6 +71,7 @@ test {
     _ = bench;
     _ = run;
     _ = tokenize;
+    _ = serve;
 }
 
 test "isFlag matches short and long forms" {

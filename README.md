@@ -2,9 +2,9 @@
 
 A single-binary, zero-dependency LLM inference engine written in Zig 0.16. It loads [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)
 models and generates text on the CPU with SIMD and a thread pool or on the Apple GPU with Metal, serving several requests
-at once from a paged KV cache, dense and MoE models; a prefix cache and an HTTP server are on the roadmap. The code favors being
-small and easy to extend over being clever: four extension seams (`Backend`, `Arch`, `Quant`, `KVSpec`) and plain structs
-everywhere else.
+at once from a paged KV cache, dense and MoE models, with a prefix cache that can keep its blocks in RAM and on disk, and an
+OpenAI-compatible HTTP server. The code favors being small and easy to extend over being clever: four extension seams
+(`Backend`, `Arch`, `Quant`, `KVSpec`) and plain structs everywhere else.
 
 ## Status
 
@@ -16,7 +16,7 @@ everywhere else.
 | M3 | Engine core and KV-cache options: continuous batching, paged KV cache, sampler, `--parallel` | done |
 | M4 | Metal backend: zero-copy weights, matrix-unit matmul and attention, concurrent dispatch, `--backend` | done |
 | M5 | MoE models: `moe_route` / `matmul_id` / `moe_combine`, OLMoE, Qwen3-MoE and Mixtral declarations, MoE fixtures | done |
-| M6 | Prefix cache, tiered KV, HTTP server | planned |
+| M6 | Prefix cache, RAM and SSD tiers, stop strings, chat templates, OpenAI-compatible HTTP server (`serve`) | done |
 
 The design, the milestone list and the measured facts behind them are in [`docs/plans/initiative.md`](docs/plans/initiative.md).
 
@@ -27,12 +27,16 @@ zig build -Doptimize=ReleaseFast
 
 zig-out/bin/uselessinfer inspect model.gguf
 zig-out/bin/uselessinfer run -m model.gguf -p "The capital of France is" -n 32 --temp 0
-zig-out/bin/uselessinfer run -m model.gguf -p "Why is the sky blue?" --chat   # instruct models that use ChatML
+zig-out/bin/uselessinfer run -m model.gguf -p "Why is the sky blue?" --chat   # instruct models: ChatML, OLMo and Llama 3 formats
 zig-out/bin/uselessinfer tokenize -m model.gguf -p "Hello, world"             # token ids, like llama-tokenize
 zig-out/bin/uselessinfer bench -m model.gguf -p 512 -n 128 -r 3 -t 8          # pp / tg throughput
 zig-out/bin/uselessinfer run -m model.gguf -p "Once upon a time" --parallel 8   # 8 requests at once, one batch per step
 zig-out/bin/uselessinfer bench -m model.gguf -n 128 --parallel 8 --kv-dtype-k q8_0 --kv-dtype-v q8_0   # aggregate t/s
 zig-out/bin/uselessinfer bench -m model.gguf -p 512 -n 128 -r 5 --backend metal   # the same on the GPU (macOS)
+zig-out/bin/uselessinfer serve -m model.gguf --port 8000 --backend metal      # OpenAI-compatible server, prefix cache on
+zig-out/bin/uselessinfer serve -m model.gguf --kv-ssd-dir ~/.cache/uselessinfer --kv-ssd-max-size 20G   # cached prompts survive a restart
+curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
+     -d '{"messages":[{"role":"user","content":"Hi"}],"stream":true}'
 ```
 
 What works today: llama-architecture models with a byte-level BPE tokenizer and F32, F16, BF16, Q8_0, Q4_0, Q4_K,
@@ -63,8 +67,20 @@ threads (`llama-bench` in the same minutes: 233 to 258 / 62.7 to 73.4) and 1501 
 backends. Qwen3-MoE and Mixtral are covered by fixtures against the f64 reference model; no Qwen3-30B-A3B file was run
 here (18.6 GB, not on this machine), and Mixtral files need `--prompt-ids` because SentencePiece is not supported yet.
 
-Not yet: SentencePiece tokenizers (Llama 2, Mixtral), chat formats other than ChatML, split GGUF files, dense Qwen2 /
-Qwen3 architectures, and fast K-quant kernels on Metal (they are correct but slow: about 96 GB/s for Q4_K).
+The prefix cache and the server (M6): full blocks of the KV cache carry the hash of the tokens before them and are shared
+between requests that start the same, per KV group (a sliding-window layer only needs the blocks inside its window), with
+the tokens re-checked on every hit and an optional cache salt per request. Blocks the pool has no room for can go to a RAM
+tier and to files, one directory per model, which survive a restart (`--kv-ram-tier`, `--kv-ssd-dir`, `--kv-ssd-max-size`).
+`serve` answers `/v1/chat/completions` and `/v1/completions` (also as server-sent events, with usage, logprobs and stop
+strings), `/v1/models`, `/health` and `/metrics`; the chat prompt is the one llama.cpp's server builds from the model's
+template, with the same token ids. On the M2 Max a second request that shares a 2k-token system prompt reaches its first token 91 to 98%
+sooner (SmolLM2 on the CPU 2098 to 43 ms, on Metal 182 to 17 ms; OLMoE on Metal 1491 to 41 ms), and after a restart a
+4.5k-token prompt comes back from the files 84 to 98% sooner than it is recomputed (SmolLM2 CPU 8116 to 128 ms, Metal 483 to
+78 ms; OLMoE Metal 3406 to 354 ms). `tools/bench_server.py` measures this against a running server.
+
+Not yet: SentencePiece tokenizers (Llama 2, Mixtral) and so Mistral's chat formats, split GGUF files, dense Qwen2 /
+Qwen3 architectures, asynchronous writes of the SSD tier, authentication and TLS in the server (it listens on 127.0.0.1
+unless told otherwise), and fast K-quant kernels on Metal (they are correct but slow: about 96 GB/s for Q4_K).
 
 ## Development
 

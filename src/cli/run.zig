@@ -131,6 +131,7 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
     if (o.system != null and !o.chat) fail("run: --system only applies with --chat", .{});
     if (o.parallel == 0) fail("run: --parallel must be at least 1", .{});
     if (o.batch == 0) fail("run: --batch-size must be at least 1", .{});
+    o.kv.check("run");
     return o;
 }
 
@@ -189,6 +190,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
         .max_num_batched_tokens = @max(o.batch, o.parallel),
         .max_model_len = n_ctx,
         .kv = o.kv.config(.paged),
+        .io = io,
         .observer = if (debug.wanted()) .{ .ctx = &debug, .onLogits = Debug.onLogits } else null,
     }) catch |err| failEngine(err, n_ctx);
     defer e.destroy();
@@ -281,6 +283,23 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
     if (n > 1 or st.preemptions > 0) {
         std.debug.print("engine: {d} steps, {d} tokens computed, at most {d} requests at once, {d} preemptions\n", .{ st.steps, st.tokens, st.peak_running, st.preemptions });
     }
+    _ = e.flushCache(std.math.maxInt(usize)); // so that the stats show what reached the tiers
+    printCacheStats(e);
+}
+
+/// What the prefix cache saved, and what its tiers did, to stderr (nothing without a cache).
+pub fn printCacheStats(e: *const engine.Engine) void {
+    if (e.cache == null) return;
+    const st = e.stats();
+    std.debug.print("prefix cache: {d} of {d} prompt tokens found in the cache ({d} of {d} requests)\n", .{
+        st.prefix_hit_tokens, st.prefix_tokens, st.prefix_hits, st.prefix_lookups,
+    });
+    if (e.tierStats()) |t| {
+        std.debug.print("tiers: {d} blocks in RAM ({d} hits), {d} files ({d:.1} MiB; {d} hits, {d} written, {d} dropped, {d} errors)\n", .{
+            t.ram_blocks, t.ram_hits,   t.ssd_files, @as(f64, @floatFromInt(t.ssd_bytes)) / (1 << 20),
+            t.ssd_hits,   t.ssd_writes, t.rejected,  t.io_errors,
+        });
+    }
 }
 
 /// The cache the engine planned, to stderr.
@@ -330,8 +349,8 @@ fn encodePrompt(gpa: std.mem.Allocator, tok: *const Tokenizer, file: *const lib.
     const text = o.prompt.?;
     if (!o.chat) return tok.encode(gpa, text, .{}, out);
     const chat = lib.tokenizer.chat;
-    const template = chat.detect(file.getString("tokenizer.chat_template"));
-    if (template == .none) std.debug.print("note: the model's chat template is not ChatML, so --chat does not wrap the prompt\n", .{});
+    const template = chat.detect(file.getString("tokenizer.chat_template"), tok.specialText(tok.bos), tok.specialText(tok.eos));
+    if (template.kind == .none) std.debug.print("note: the model's chat template is not one that is built in, so --chat does not wrap the prompt\n", .{});
     var messages: [2]chat.Message = undefined;
     var n: usize = 0;
     if (o.system) |s| {
@@ -343,7 +362,8 @@ fn encodePrompt(gpa: std.mem.Allocator, tok: *const Tokenizer, file: *const lib.
     var formatted: std.ArrayList(u8) = .empty;
     defer formatted.deinit(gpa);
     try chat.format(gpa, template, messages[0..n], true, &formatted);
-    try tok.encode(gpa, formatted.items, .{}, out);
+    // The formatted prompt has the BOS where the template wants it: the tokenizer must not add another.
+    try tok.encode(gpa, formatted.items, .{ .add_special = template.kind == .none }, out);
 }
 
 /// Writes generated tokens as ids (no tokenizer) or as text, holding back incomplete UTF-8 sequences

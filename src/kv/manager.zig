@@ -19,10 +19,17 @@ pub const GroupConfig = struct {
     table_len: u32,
 };
 
-const Table = struct {
+pub const Table = struct {
     blocks: std.ArrayList(u32) = .empty,
     /// Entries below this index were released by the window.
     first_live: u32 = 0,
+};
+
+/// Called with a block that still carries a prefix-cache hash just before the pool hands it out for new contents
+/// (see `cache.zig`: the cache drops the block from its index and lets the tiers keep the contents).
+pub const Evict = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, group: usize, block: u32) void,
 };
 
 pub const Manager = struct {
@@ -32,6 +39,7 @@ pub const Manager = struct {
     /// `tables[seq * n_groups + group]`.
     tables: []Table,
     open_seqs: []bool,
+    evict: ?Evict = null,
 
     pub fn init(gpa: Allocator, cfgs: []const GroupConfig, max_seqs: u32) Allocator.Error!Manager {
         var m: Manager = .{
@@ -78,7 +86,7 @@ pub const Manager = struct {
         return m.cfgs.len;
     }
 
-    fn table(m: *const Manager, seq: SeqId, g: usize) *Table {
+    pub fn table(m: *const Manager, seq: SeqId, g: usize) *Table {
         return &m.tables[@as(usize, seq) * m.cfgs.len + g];
     }
 
@@ -141,13 +149,20 @@ pub const Manager = struct {
         return true;
     }
 
+    /// The least recently released block of group `g`, for new contents; null when none is free.
+    pub fn take(m: *Manager, g: usize) ?u32 {
+        const id = m.pools[g].allocate() orelse return null;
+        if (m.evict) |e| if (m.pools[g].hashOf(id) != null) e.f(e.ctx, g, id);
+        return id;
+    }
+
     /// Extend the tables to cover positions `0 .. n_tokens` in every group, or change nothing.
     pub fn grow(m: *Manager, seq: SeqId, n_tokens: u32) error{OutOfBlocks}!void {
         if (!m.canGrow(seq, n_tokens)) return error.OutOfBlocks;
         for (0..m.cfgs.len) |g| {
             const t = m.table(seq, g);
             const want = m.blocksFor(g, n_tokens);
-            while (t.blocks.items.len < want) t.blocks.appendAssumeCapacity(m.pools[g].allocate().?);
+            while (t.blocks.items.len < want) t.blocks.appendAssumeCapacity(m.take(g).?);
         }
     }
 

@@ -7,6 +7,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const sampler = @import("sampler.zig");
 const kv_manager = @import("../kv/manager.zig");
+const kv_cache = @import("../kv/cache.zig");
+const kv_prefix = @import("../kv/prefix.zig");
 
 pub const RequestId = u64;
 
@@ -31,6 +33,8 @@ pub const Params = struct {
     stop_ids: []const u32 = &.{},
     /// Report log-probabilities: null for none, 0 for the sampled token's, n for that plus the n likeliest tokens.
     logprobs: ?u8 = null,
+    /// Requests with different salts never share cached blocks (only matters when the engine has a prefix cache).
+    cache_salt: []const u8 = "",
 };
 
 pub const Status = enum { waiting, running };
@@ -38,7 +42,7 @@ pub const Status = enum { waiting, running };
 pub const Request = struct {
     gpa: Allocator,
     id: RequestId,
-    /// `stop_ids` is the request's own copy.
+    /// `stop_ids` is the request's own copy; `cache_salt` is not kept (see `salt_hash`).
     params: Params,
     /// The prompt, then the generated tokens; capacity is reserved for the longest it can become.
     tokens: std.ArrayList(u32),
@@ -50,6 +54,10 @@ pub const Request = struct {
     sampler: sampler.Sampler,
     /// How many times the request was preempted and recomputed.
     n_preempted: u32 = 0,
+    /// The prefix cache's hash seed of `params.cache_salt`, and how far the hashing of the tokens has got (set when the
+    /// request is admitted).
+    salt_hash: u64,
+    chain: kv_cache.Chain,
 
     pub fn create(gpa: Allocator, id: RequestId, prompt: []const u32, params: Params, max_model_len: u32) Allocator.Error!*Request {
         const r = try gpa.create(Request);
@@ -61,6 +69,7 @@ pub const Request = struct {
         const cap = @min(@as(u64, prompt.len) + params.max_tokens, @max(max_model_len, prompt.len));
         try tokens.ensureTotalCapacityPrecise(gpa, @intCast(cap));
         tokens.appendSliceAssumeCapacity(prompt);
+        const salt_hash = kv_prefix.saltHash(params.cache_salt);
         r.* = .{
             .gpa = gpa,
             .id = id,
@@ -68,8 +77,11 @@ pub const Request = struct {
             .tokens = tokens,
             .n_prompt = @intCast(prompt.len),
             .sampler = sampler.Sampler.init(params.sampling),
+            .salt_hash = salt_hash,
+            .chain = .{ .hash = salt_hash },
         };
         r.params.stop_ids = stop_ids;
+        r.params.cache_salt = ""; // only its hash is kept: the caller's string need not outlive the call
         return r;
     }
 

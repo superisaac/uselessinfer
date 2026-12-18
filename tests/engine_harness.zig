@@ -127,6 +127,8 @@ pub const Run = struct {
     /// Blocks of each group's pool, and the most that were in use at once.
     n_blocks: [max_groups]u32 = @splat(0),
     peak_used: [max_groups]u32 = @splat(0),
+    /// What the tiers of the prefix cache held and did, when the engine had them.
+    tier: ?lib.kv.tier.Stats = null,
 
     pub fn deinit(r: Run) void {
         freeTraces(r.traces);
@@ -155,6 +157,7 @@ pub fn runEngine(be: Backend, dec: Decoder, jobs: []const Job, o_in: engine.Opti
         try e.step();
         steps += 1;
         try e.mgr.verify();
+        if (e.cache) |c| try c.verify();
         for (e.plan.groups, 0..) |g, gi| {
             run.n_blocks[gi] = g.n_blocks;
             run.peak_used[gi] = @max(run.peak_used[gi], g.n_blocks - e.mgr.freeBlocks(gi));
@@ -169,6 +172,7 @@ pub fn runEngine(be: Backend, dec: Decoder, jobs: []const Job, o_in: engine.Opti
     try testing.expect(recorder.ok);
     for (e.plan.groups, 0..) |g, gi| try testing.expectEqual(g.n_blocks, e.mgr.freeBlocks(gi));
     run.stats = e.stats();
+    run.tier = e.tierStats();
     return run;
 }
 

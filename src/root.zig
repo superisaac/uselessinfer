@@ -22,6 +22,7 @@ pub const diag = @import("core/diag.zig");
 pub const model = @import("model/model.zig");
 pub const kv = @import("kv/kv.zig");
 pub const engine = @import("engine/engine.zig");
+pub const server = @import("server/server.zig");
 
 test {
     std.testing.refAllDecls(@This());

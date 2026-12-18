@@ -63,7 +63,19 @@ pub const KVConfig = struct {
     /// Attend to at most this many recent tokens in every layer (0: what the model says). Lossy: it changes the
     /// model's output, in exchange for a bounded cache.
     window: u32 = 0,
+    /// Share full blocks between requests whose prefix hashes match (paged layout only).
+    prefix_cache: bool = false,
+    /// Where cached blocks go when the pool recycles them, and where they persist across restarts. Needs `prefix_cache`.
+    tier: ?Tier = null,
     budget: Budget = .{ .fraction = 0.5 },
+
+    /// Host-memory and SSD tiers for prefix-cache blocks. A zero `ram_bytes` or a null `ssd_dir` disables that tier;
+    /// a zero `ssd_max_bytes` means no cap on the SSD tier.
+    pub const Tier = struct {
+        ram_bytes: usize = 0,
+        ssd_dir: ?[]const u8 = null,
+        ssd_max_bytes: usize = 0,
+    };
 
     pub fn validDType(t: DType) bool {
         return switch (t) {
@@ -153,6 +165,12 @@ pub fn plan(gpa: Allocator, specs: []const KVSpec, cfg: KVConfig, lim: Limits, m
         return error.InvalidArgument;
     if (cfg.layout == .paged and cfg.block_size == 0) return error.InvalidArgument;
     if (!KVConfig.validDType(cfg.dtype_k) or !KVConfig.validDType(cfg.dtype_v)) return error.BadKVType;
+    if (cfg.prefix_cache and cfg.layout != .paged) return error.InvalidArgument;
+    if (cfg.tier) |t| {
+        if (!cfg.prefix_cache or cfg.layout != .paged) return error.InvalidArgument;
+        if (t.ram_bytes == 0 and t.ssd_dir == null) return error.InvalidArgument;
+        if (t.ssd_dir) |d| if (d.len == 0) return error.InvalidArgument;
+    }
 
     var kinds: [max_groups]KVSpec = undefined;
     var n_groups: usize = 0;
@@ -369,4 +387,11 @@ test "bad configurations are rejected" {
     for (&five, 0..) |*s, i| s.* = full(2, 32 + @as(u32, @intCast(i)));
     try testing.expectError(error.TooManyGroups, plan(testing.allocator, &five, .{ .budget = budget }, small, 0));
     try testing.expectError(error.InvalidArgument, plan(testing.allocator, &.{sliding(2, 32, 0)}, .{ .budget = budget }, small, 0));
+    // Prefix caching needs a paged cache; a tier needs the prefix cache and something configured.
+    try testing.expectError(error.InvalidArgument, plan(testing.allocator, &ok, .{ .layout = .contiguous, .prefix_cache = true, .budget = budget }, small, 0));
+    try testing.expectError(error.InvalidArgument, plan(testing.allocator, &ok, .{ .tier = .{ .ram_bytes = 1 << 20 }, .budget = budget }, small, 0));
+    try testing.expectError(error.InvalidArgument, plan(testing.allocator, &ok, .{ .prefix_cache = true, .tier = .{}, .budget = budget }, small, 0));
+    try testing.expectError(error.InvalidArgument, plan(testing.allocator, &ok, .{ .prefix_cache = true, .tier = .{ .ssd_dir = "" }, .budget = budget }, small, 0));
+    var with_prefix = try plan(testing.allocator, &ok, .{ .prefix_cache = true, .tier = .{ .ssd_dir = "/tmp/x", .ssd_max_bytes = 1 << 20 }, .budget = budget }, small, 0);
+    with_prefix.deinit();
 }

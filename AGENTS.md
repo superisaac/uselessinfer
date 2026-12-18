@@ -20,6 +20,10 @@ zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 3 -t 8   # pp / tg
 zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 5 -t 8 --parallel 8   # the engine with 8 requests at once (aggregate t/s)
 zig-out/bin/uselessinfer run -m MODEL.gguf -p "..." -n 64 --temp 0 --parallel 4     # 4 requests at once; --kv-* choose the cache
 zig-out/bin/uselessinfer bench -m MODEL.gguf -p 512 -n 128 -r 5 --backend metal --profile   # the GPU; --profile: GPU time per step
+zig-out/bin/uselessinfer run -m MODEL.gguf -p "..." -n 64 --temp 0 --prefix-cache --kv-ssd-dir DIR   # cached blocks in files; 2nd run reads them
+zig-out/bin/uselessinfer serve -m MODEL.gguf --port 8000 --kv-ssd-dir DIR --kv-ssd-max-size 20G   # OpenAI-compatible server (prefix cache on)
+python3 -I tools/bench_server.py --url http://127.0.0.1:8000 --prefix-tokens 2048 -r 5   # TTFT of a request that shares a system prompt
+python3 -I tools/openai_sdk_check.py --url http://127.0.0.1:8000/v1   # the real OpenAI SDK against the server (needs `pip install openai`)
 zig build fmt-check                         # formatting check (CI); `zig build fmt` rewrites files
 zig build -Dtarget=x86_64-linux             # cross-compile check
 USELESSINFER_MODELS=<dir> zig build test    # also run tests that need real GGUF models (skipped when unset)
@@ -62,7 +66,15 @@ conformance harness poisons the workspace with NaN so that a read of memory noth
 `tests/metal.zig` and `tests/conformance_cpu.zig` run the same suite a second time on a GPU whose families of kernels are
 forced one way or the other, and on several CPU thread counts and SIMD settings; the MoE ops of the suite live in
 `tests/conformance_moe.zig`, and `tests/model_moe.zig` holds the MoE model, engine and real-OLMoE tests.
-llama.cpp tools (`llama-cli`, `llama-tokenize`, `llama-eval-callback`, `llama-bench`) are the reference oracle for tests.
+llama.cpp tools (`llama-cli`, `llama-tokenize`, `llama-eval-callback`, `llama-bench`) are the reference oracle for tests. For chat
+prompts the oracle is `llama-server`: POST the messages to `/apply-template` for the text its Jinja engine renders from the model's
+template, and feed that text to `llama-tokenize --ids --no-escape -f FILE`; `tests/chat_models.zig` records such ids. (A llama-server
+started from a non-interactive shell with `&` ignores SIGINT: stop it with SIGTERM.)
+
+The prefix cache (`src/kv/cache.zig`) and its tiers (`tier.zig`) are tested by `kv/cache_tests.zig` (a model-based random
+workload: every live block must hold the contents of its own token prefix), `kv/tier_tests.zig`, `tests/engine_prefix.zig` and
+`tests/engine_hybrid.zig` (bit-exact against the single-stream runner on the CPU). The server is tested end to end by
+`tests/server_e2e.zig` over loopback sockets, with `fixture.Options.tokenizer` giving the generated model a byte-level tokenizer.
 
 ## Architecture: four extension seams
 
@@ -85,6 +97,17 @@ Everything else is a plain struct; avoid inheritance and plugin systems.
   `@exp`: that calls the libm of the build, which is compiler_rt's in an executable and the system's in a test binary,
   and the two disagree in the last bit on some inputs. The same goes for other libm calls on data (the CPU determinism
   tests across binaries found it on the router's softmax).
+- Threads: only one thread touches an `Engine`. The server (`src/server/`) runs it on a thread of its own behind `service.zig`,
+  whose one `std.Io.Mutex` (there is no `std.Thread.Mutex` in Zig 0.16) guards the queue, the jobs' event lists and the snapshot
+  that `/metrics` reads; the engine's `step` runs with the mutex released. A `Job` is owned by its connection thread, but the engine
+  thread holds a pointer to it from `submit` until the job is done: `Service.finish` waits for that. Read a job's `err` only after
+  `wait` has said it is done.
+- The prefix cache is bookkeeping on top of the block pool: a cached block is a free block that still has its hash, and
+  `Manager.take` is the one place where it is recycled (the cache saves it to the tiers there). Blocks are immutable once hashed, so
+  saving may happen any time; files are named by the hash chain, which does not depend on the model, so each model has its own
+  directory (the fingerprint of `engine/fingerprint.zig`).
+- Zig's test runner fails a test that logs an error (`std.log.err`): log warnings for failures that are also returned.
+  Tests that need a directory use `std.testing.tmpDir` and give the code the relative path `.zig-cache/tmp/<sub_path>/...`.
 - Reference projects (llama.cpp, vLLM, oMLX, MLX) are for reading the design only; do not copy their code.
 - The project is MIT-licensed.
 - Run test and lint before each auto commit

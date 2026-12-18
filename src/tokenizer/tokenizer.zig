@@ -11,9 +11,10 @@ const Allocator = std.mem.Allocator;
 const gguf = @import("../gguf/gguf.zig");
 const bpe = @import("bpe.zig");
 const pretok = @import("pretok.zig");
-const utf8 = @import("utf8.zig");
+pub const utf8 = @import("utf8.zig");
 
 pub const chat = @import("chat.zig");
+pub const stop = @import("stop.zig");
 pub const Utf8Stream = utf8.Utf8Stream;
 
 const log = std.log.scoped(.tokenizer);
@@ -226,6 +227,11 @@ pub const Tokenizer = struct {
         return id < t.n_vocab and (t.types[id] == .unknown or t.types[id] == .control or t.types[id] == .user_defined);
     }
 
+    /// The text of a special token such as BOS or EOS ("" for none): what a chat template writes for `bos_token`.
+    pub fn specialText(t: *const Tokenizer, id: ?u32) []const u8 {
+        return if (id) |i| t.tokenText(i) else "";
+    }
+
     /// The id whose stored text is exactly `text` (e.g. "<|im_end|>"), if any.
     pub fn tokenId(t: *const Tokenizer, text: []const u8) ?u32 {
         return t.token_to_id.get(text);
@@ -341,6 +347,7 @@ fn byteTokenValue(text: []const u8) ?u8 {
 test {
     _ = bpe;
     _ = chat;
+    _ = stop;
     _ = pretok;
     _ = utf8;
     _ = @import("unicode_tables.zig");

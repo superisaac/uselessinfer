@@ -7,6 +7,7 @@
 const std = @import("std");
 const lib = @import("uselessinfer");
 const args_util = @import("args.zig");
+const run_cmd = @import("run.zig");
 
 const Args = args_util.Args;
 const fail = args_util.fail;
@@ -86,6 +87,9 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
     }
     if (o.parallel == 0 and (o.kv.layout != null or o.kv.blocks != null or o.kv.block_size != 16))
         fail("bench: --kv-layout, --kv-blocks and --kv-block-size need --parallel (the runner has one contiguous cache)", .{});
+    if (o.parallel == 0 and (o.kv.prefix_cache or o.kv.ram_tier > 0 or o.kv.ssd_dir != null))
+        fail("bench: the prefix cache and its tiers need --parallel (they belong to the engine)", .{});
+    o.kv.check("bench");
     if (o.model == null) fail("bench: -m <model.gguf> is required", .{});
     if (o.n_prompt == 0 and o.n_gen == 0) fail("bench: nothing to measure (-p and -n are both 0)", .{});
     if (o.reps == 0) fail("bench: --repetitions must be at least 1", .{});
@@ -164,6 +168,9 @@ const Bench = struct {
     ids: []const u32,
     runner: ?lib.engine.Runner = null,
     eng: ?*lib.engine.Engine = null,
+    /// Runs so far: with a prefix cache, every run has a cache salt of its own, so that no run finds the prompt of an earlier
+    /// one in the cache (this measures computing, which is what pp and tg mean; use `tools/bench_server.py` for hits).
+    runs: u32 = 0,
 
     /// Requests that run at once.
     fn streams(b: Bench) u32 {
@@ -177,7 +184,15 @@ const Bench = struct {
             // pp: prompts of n_prompt tokens that ask for one token. tg: a one-token prompt that asks for n_gen tokens.
             const prompt = if (which == .pp) b.ids[0..o.n_prompt] else b.ids[0..1];
             const max_tokens: u32 = if (which == .pp) 1 else o.n_gen;
-            for (0..o.parallel) |_| _ = try e.add(prompt, .{ .max_tokens = max_tokens });
+            b.runs += 1;
+            var salt: [16]u8 = undefined;
+            const cache_salt = std.fmt.bufPrint(&salt, "{d}", .{b.runs}) catch unreachable;
+            for (0..o.parallel) |i| {
+                // The requests of one run share nothing either: each has its own salt too.
+                var each: [24]u8 = undefined;
+                const s = std.fmt.bufPrint(&each, "{s}.{d}", .{ cache_salt, i }) catch unreachable;
+                _ = try e.add(prompt, .{ .max_tokens = max_tokens, .cache_salt = s });
+            }
             const t0 = std.Io.Timestamp.now(b.io, .awake);
             while (e.hasWork()) try e.step();
             return seconds(t0.durationTo(std.Io.Timestamp.now(b.io, .awake)));
@@ -259,6 +274,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
             .max_num_batched_tokens = @max(o.batch, o.parallel),
             .max_model_len = @max(o.n_prompt + 1, o.n_gen + 2),
             .kv = o.kv.config(.paged),
+            .io = io,
         }) catch |err| fail("cannot set up the engine: {t}", .{err});
         const e = bench.eng.?;
         std.debug.print("engine: {d} requests at once, kv cache {d:.1} MiB ({s}, {d} blocks of {d} tokens, {s}/{s})\n", .{
@@ -304,6 +320,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
         });
     }
     try out.flush();
+    if (bench.eng) |e| run_cmd.printCacheStats(e);
 
     var failed = false;
     if (o.min_pp) |min| if (pp.?.mean < min) {

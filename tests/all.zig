@@ -7,5 +7,8 @@ test {
     _ = @import("model_moe.zig");
     _ = @import("engine_e2e.zig");
     _ = @import("engine_hybrid.zig");
+    _ = @import("engine_prefix.zig");
+    _ = @import("server_e2e.zig");
+    _ = @import("chat_models.zig");
     _ = @import("metal.zig");
 }

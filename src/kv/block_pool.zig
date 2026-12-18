@@ -13,6 +13,9 @@ const Block = struct {
     /// Neighbours in the free queue; meaningful only while `refs == 0`.
     prev: u32 = none,
     next: u32 = none,
+    /// Prefix-cache hash of the block's contents once it is full; kept while the block sits free in the pool so that a
+    /// later request can reuse it, and cleared when the block is taken out for new contents.
+    hash: ?u64 = null,
 };
 
 pub const BlockPool = struct {
@@ -47,6 +50,18 @@ pub const BlockPool = struct {
 
     pub fn refCount(p: *const BlockPool, id: u32) u32 {
         return p.blocks[id].refs;
+    }
+
+    pub fn hashOf(p: *const BlockPool, id: u32) ?u64 {
+        return p.blocks[id].hash;
+    }
+
+    pub fn setHash(p: *BlockPool, id: u32, h: u64) void {
+        p.blocks[id].hash = h;
+    }
+
+    pub fn clearHash(p: *BlockPool, id: u32) void {
+        p.blocks[id].hash = null;
     }
 
     /// Take the least recently released block; its count becomes 1. Null when none is free.
@@ -155,6 +170,25 @@ test "a shared block is free only after every holder released it" {
     try testing.expect(p.allocate() == null);
     p.release(1);
     try testing.expectEqual(@as(u32, 1), p.allocate().?);
+}
+
+test "a hash stays on the block while it is shared or free until it is cleared" {
+    var p = try BlockPool.init(testing.allocator, 3);
+    defer p.deinit();
+    const a = p.allocate().?;
+    try testing.expectEqual(@as(?u64, null), p.hashOf(a));
+    p.setHash(a, 0xabc);
+    p.touch(a);
+    p.release(a);
+    p.release(a);
+    try testing.expectEqual(@as(u32, 3), p.nFree());
+    try testing.expectEqual(@as(?u64, 0xabc), p.hashOf(a)); // still cached
+    // The free block in the middle of the queue keeps its hash while another block is taken out.
+    _ = p.allocate().?;
+    try testing.expectEqual(@as(?u64, 0xabc), p.hashOf(a));
+    p.clearHash(a);
+    try testing.expectEqual(@as(?u64, null), p.hashOf(a));
+    try p.verify();
 }
 
 test "an empty pool never allocates" {

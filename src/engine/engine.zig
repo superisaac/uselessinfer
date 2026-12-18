@@ -9,11 +9,14 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const backend = @import("../backend/backend.zig");
 const decoder = @import("../model/decoder.zig");
+const kv_cache = @import("../kv/cache.zig");
 const kv_manager = @import("../kv/manager.zig");
 const kv_spec = @import("../kv/spec.zig");
 const kv_store = @import("../kv/store.zig");
+const kv_tier = @import("../kv/tier.zig");
 
 pub const executor = @import("executor.zig");
+pub const fingerprint = @import("fingerprint.zig");
 pub const request = @import("request.zig");
 pub const runner = @import("runner.zig");
 pub const sampler = @import("sampler.zig");
@@ -39,7 +42,7 @@ pub const Error = error{
     InvalidArgument,
     /// Work is waiting but nothing fits in the cache (the plan makes this impossible for valid requests).
     NoProgress,
-} || Allocator.Error || backend.Error || executor.Error || kv_spec.Error;
+} || Allocator.Error || backend.Error || executor.Error || kv_spec.Error || kv_tier.Tier.Error;
 
 /// Called with the raw logits row of every request that is about to be sampled (debug options and tests).
 pub const Observer = struct {
@@ -57,6 +60,8 @@ pub const Options = struct {
     kv: kv_spec.KVConfig = .{},
     /// The memory `kv.budget.fraction` is a fraction of; 0 asks the system for its physical memory.
     memory_bytes: u64 = 0,
+    /// The tiers of the prefix cache read and write files, which needs this (`kv.tier`).
+    io: ?std.Io = null,
     observer: ?Observer = null,
 };
 
@@ -69,6 +74,9 @@ pub const Engine = struct {
     mgr: kv_manager.Manager,
     exec: executor.Executor,
     sched: scheduler.Scheduler,
+    /// Present when `kv.prefix_cache` is on, and the tiers behind it when `kv.tier` is set.
+    cache: ?*kv_cache.PrefixCache,
+    tier: ?*kv_tier.Tier,
     scratch: sampler.Scratch,
     steps: std.ArrayList(executor.SeqStep),
     out: std.ArrayList(Event),
@@ -117,6 +125,19 @@ pub const Engine = struct {
         e.steps = try std.ArrayList(executor.SeqStep).initCapacity(gpa, o.max_num_seqs);
         errdefer e.steps.deinit(gpa);
         e.out = try std.ArrayList(Event).initCapacity(gpa, o.max_num_seqs);
+        errdefer e.out.deinit(gpa);
+
+        e.tier = null;
+        e.cache = null;
+        if (o.kv.prefix_cache) {
+            if (o.kv.tier) |tc| {
+                const io = o.io orelse return error.InvalidArgument;
+                e.tier = try kv_tier.Tier.create(gpa, io, &e.store, &e.plan, fingerprint.compute(dec, &e.plan), tc);
+            }
+            errdefer if (e.tier) |t| t.destroy();
+            e.cache = try kv_cache.PrefixCache.create(gpa, &e.mgr, if (e.tier) |t| t.hooks() else null);
+            e.sched.cache = e.cache;
+        }
         return e;
     }
 
@@ -125,6 +146,11 @@ pub const Engine = struct {
         const gpa = e.gpa;
         for (e.sched.running.items) |r| r.destroy();
         while (e.sched.waiting.popFront()) |r| r.destroy();
+        if (e.cache) |c| {
+            _ = c.flush(std.math.maxInt(usize)); // what the persistent tier does not have yet
+            c.destroy();
+        }
+        if (e.tier) |t| t.destroy();
         e.out.deinit(gpa);
         e.steps.deinit(gpa);
         e.sched.deinit();
@@ -170,6 +196,17 @@ pub const Engine = struct {
 
     pub fn stats(e: *const Engine) Stats {
         return e.sched.stats;
+    }
+
+    /// What the tiers of the prefix cache hold and did; null without tiers.
+    pub fn tierStats(e: *const Engine) ?kv_tier.Stats {
+        return if (e.tier) |t| t.snapshot() else null;
+    }
+
+    /// Hand at most `limit` blocks that are only in the pool to the persistent tier (the server does this when idle);
+    /// returns how many it saved.
+    pub fn flushCache(e: *Engine, limit: usize) usize {
+        return if (e.cache) |c| c.flush(limit) else 0;
     }
 
     /// Run one step: schedule, compute, sample. Does nothing when there is no work.
@@ -228,6 +265,7 @@ pub const Engine = struct {
 
 test {
     _ = executor;
+    _ = fingerprint;
     _ = request;
     _ = runner;
     _ = sampler;
