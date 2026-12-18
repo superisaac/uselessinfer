@@ -24,6 +24,8 @@ zig-out/bin/uselessinfer run -m MODEL.gguf -p "..." -n 64 --temp 0 --prefix-cach
 zig-out/bin/uselessinfer serve -m MODEL.gguf --port 8000 --kv-ssd-dir DIR --kv-ssd-max-size 20G   # OpenAI-compatible server (prefix cache on)
 python3 -I tools/bench_server.py --url http://127.0.0.1:8000 --prefix-tokens 2048 -r 5   # TTFT of a request that shares a system prompt
 python3 -I tools/openai_sdk_check.py --url http://127.0.0.1:8000/v1   # the real OpenAI SDK against the server (needs `pip install openai`)
+zig-out/bin/uselessinfer run -m MODEL.gguf -p "..." --chat --temp 0 --spec-draft 8   # speculative decoding (prompt lookup): same output, prints the acceptance
+python3 -I tools/bench_spec.py -m MODEL.gguf --backend cpu --reps 5 --draft 4,8       # its speed on five kinds of text, and that the text is the same
 zig build fmt-check                         # formatting check (CI); `zig build fmt` rewrites files
 zig build -Dtarget=x86_64-linux             # cross-compile check
 USELESSINFER_MODELS=<dir> zig build test    # also run tests that need real GGUF models (skipped when unset)
@@ -108,6 +110,17 @@ Everything else is a plain struct; avoid inheritance and plugin systems.
   directory (the fingerprint of `engine/fingerprint.zig`).
 - Zig's test runner fails a test that logs an error (`std.log.err`): log warnings for failures that are also returned.
   Tests that need a directory use `std.testing.tmpDir` and give the code the relative path `.zig-cache/tmp/<sub_path>/...`.
+- Speculative decoding (`src/engine/spec.zig`) is exact because the engine samples every token itself: a draft only decides
+  which rows of logits are computed ahead of time (`SeqStep.draft`, `SeqStep.rows`), and row `j` is sampled, with the request's
+  own sampler, history and random stream, only if the tokens before it were confirmed. `n_computed` counts the request's tokens
+  and the confirmed drafted ones, and blocks are registered in the prefix cache only after that, so a rejected draft leaves
+  nothing behind. A `spec.Config` reaches the scheduler resolved (n-gram lengths of 0 are filled in per model by `Engine.create`;
+  `propose` asserts it). Tests drive drafts with `harness.Script` (the continuation each job has alone, spoiled on purpose) and
+  compare with the single-stream runner; a test that only passes because drafts never happen is the thing to look for
+  (`expectMixed` and `expectNoRecompute` in `tests/engine_spec.zig`).
+- `zig build` installs a Debug binary into `zig-out/bin`, and so do the cross-compile checks (a Linux executable): before every
+  measurement rebuild with `-Doptimize=ReleaseFast` (a Debug `uselessinfer` is 30 times slower and looks like a regression),
+  or build elsewhere with `--prefix DIR`.
 - Reference projects (llama.cpp, vLLM, oMLX, MLX) are for reading the design only; do not copy their code.
 - The project is MIT-licensed.
 - Run test and lint before each auto commit

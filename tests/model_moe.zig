@@ -16,6 +16,7 @@ const gpa = std.testing.allocator;
 const Fixture = lib.model.fixture.Options;
 const Loaded = lib.model.fixture.Loaded;
 const Job = harness.Job;
+const Script = harness.Script;
 
 const prompt = [_]u32{ 3, 17, 5, 5, 39, 0, 12, 8, 21, 30, 2, 11, 1 };
 /// Two tokens to feed one at a time after the prompt, which is how a request decodes.
@@ -308,4 +309,51 @@ test "OLMoE reproduces llama.cpp" {
 
 test "OLMoE reproduces llama.cpp (GPU)" {
     try olmoeReproduces(.metal);
+}
+
+/// Drafts with experts: the tokens of a draft go through the experts their own scores choose, so a confirmed token has the
+/// logits it would have alone, and one that is not confirmed leaves nothing behind (on the CPU bit for bit).
+fn speculation(t: Target) !void {
+    const models = [_]Fixture{
+        .{ .arch = "olmoe", .dtype = .q8_0, .head_dim = 32, .n_expert = 8, .n_expert_used = 2, .n_ff_exp = 32 },
+        .{ .arch = "qwen3moe", .dtype = .f32, .head_dim = 32, .n_layer = 3, .n_dense_leading = 1, .n_expert = 6, .n_expert_used = 3, .n_ff_exp = 32, .n_expert_shared = 1 },
+    };
+    const jobs = [_]Job{
+        .{ .prompt = &.{ 3, 17, 5, 5, 39, 0, 12, 8, 21, 30 }, .params = .{ .max_tokens = 14 } },
+        .{ .prompt = &.{ 30, 2, 11, 1, 1, 7 }, .params = .{ .max_tokens = 16, .sampling = .{ .temp = 0.9, .top_k = 8, .seed = 7 } } },
+        .{ .prompt = &.{ 1, 4, 9, 16, 25, 36, 2, 8, 13 }, .params = .{ .max_tokens = 12 } },
+        .{ .prompt = &.{ 6, 6, 6 }, .params = .{ .max_tokens = 18 } },
+    };
+    const max_len = 40;
+    var accepted: u64 = 0;
+    for (models) |o| for (t.threadCounts()) |threads| {
+        errdefer std.debug.print("{s}, {s}, {d} threads\n", .{ o.arch, @tagName(o.dtype), threads });
+        const l = try t.load(gpa, o, threads);
+        defer l.deinit();
+        const dec = l.model.decoder();
+        const want = try harness.soloAll(l.be, dec, &jobs, max_len, .{});
+        defer harness.freeTraces(want);
+        for ([_]Script.Mode{ .right, .mixed }) |mode| for ([_]u32{ 3, 64 }) |chunk| {
+            var script = Script.init(&jobs, want, dec.w.n_vocab, chunk, mode);
+            const run = try harness.runEngine(l.be, dec, &jobs, .{
+                .max_num_seqs = 3,
+                .max_num_batched_tokens = chunk,
+                .max_model_len = max_len,
+                .kv = .{ .block_size = 4, .budget = .{ .n_blocks = 40 } },
+                .spec = .{ .max_draft = 6, .source = script.source() },
+            }, &.{});
+            defer run.deinit();
+            try harness.expectTraces(want, run.traces, dec.w.n_vocab, t.batchTol());
+            accepted += run.stats.draft_accepted;
+        };
+    };
+    try std.testing.expect(accepted > 0);
+}
+
+test "requests with experts that carry drafts give what each gives alone" {
+    try speculation(.cpu);
+}
+
+test "requests with experts that carry drafts give what each gives alone (GPU)" {
+    try speculation(.metal);
 }

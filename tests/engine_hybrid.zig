@@ -17,6 +17,7 @@ const soloAll = harness.soloAll;
 const runEngine = harness.runEngine;
 const expectTraces = harness.expectTraces;
 const expectedHits = @import("engine_prefix.zig").expectedHits;
+const Script = harness.Script;
 
 /// The fixture is a llama model, which has no sliding layers. This one declares that every other layer slides, as gemma2
 /// does: layers 0 and 2 look at the last 5 positions, layers 1 and 3 at everything. Two cache groups.
@@ -188,4 +189,49 @@ test "a hybrid model shares prefix blocks of both groups, whatever the window gr
 
 test "a hybrid model shares prefix blocks of both groups, whatever the window group still holds (GPU)" {
     try hybridPrefix(.metal);
+}
+
+/// Drafts on a model with a sliding group and a full group: the window group allocates and releases blocks as the window moves,
+/// and a draft that is not confirmed must leave neither of them short of a block or holding a wrong one. Pools as the plan
+/// sizes them, and the tight pool of the preemption test above (where drafts only ever use blocks that are free).
+fn hybridSpec(t: Target) !void {
+    const l = try t.load(gpa, hybrid.options, 1);
+    defer l.deinit();
+    var arch: lib.model.Arch = undefined;
+    const dec = hybrid.decoder(l, &arch);
+    const max_len = 18;
+    const jobs = [_]Job{
+        .{ .prompt = &.{ 3, 17, 5, 5, 39, 0, 12, 8 }, .params = .{ .max_tokens = 10 } },
+        .{ .prompt = &.{ 30, 2, 11, 1, 6 }, .params = .{ .max_tokens = 12 } },
+        .{ .prompt = &.{ 9, 9, 8, 7 }, .params = .{ .max_tokens = 13 } },
+    };
+    const want = try soloAll(l.be, dec, &jobs, max_len, .{});
+    defer freeTraces(want);
+    var accepted: u64 = 0;
+    var preemptions: u64 = 0;
+    for ([_]lib.kv.spec.Budget{ .{ .bytes = 1 << 30 }, .{ .n_blocks = 7 } }) |budget| for ([_]Script.Mode{ .right, .mixed }) |mode| for ([_]u32{ 4, 8 }) |chunk| {
+        errdefer std.debug.print("budget {any}, {s}, chunk {d}\n", .{ budget, @tagName(mode), chunk });
+        var script = Script.init(&jobs, want, dec.w.n_vocab, chunk, mode);
+        const run = try runEngine(l.be, dec, &jobs, .{
+            .max_num_seqs = 3,
+            .max_num_batched_tokens = chunk,
+            .max_model_len = max_len,
+            .kv = .{ .block_size = 3, .budget = budget },
+            .spec = .{ .max_draft = 4, .source = script.source() },
+        }, &.{});
+        defer run.deinit();
+        try testing.expectEqual(@as(usize, 2), run.n_groups);
+        try expectTraces(want, run.traces, dec.w.n_vocab, t.batchTol());
+        accepted += run.stats.draft_accepted;
+        preemptions += run.stats.preemptions;
+    };
+    try testing.expect(accepted > 0 and preemptions > 0);
+}
+
+test "a hybrid model with drafts gives the same tokens, in a roomy cache and in a tight one" {
+    try hybridSpec(.cpu);
+}
+
+test "a hybrid model with drafts gives the same tokens, in a roomy cache and in a tight one (GPU)" {
+    try hybridSpec(.metal);
 }

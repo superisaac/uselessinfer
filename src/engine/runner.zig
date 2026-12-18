@@ -117,7 +117,7 @@ pub const Runner = struct {
                 .seq = r.seq,
                 .tokens = tokens[done..][0..n],
                 .pos0 = r.n_past,
-                .want_logits = last,
+                .rows = @intFromBool(last),
             }});
             r.n_past += @intCast(n);
             done += n;

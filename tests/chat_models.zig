@@ -138,3 +138,45 @@ test "SmolLM2: requests sharing a long text compute it once, and again after a r
 test "SmolLM2: requests sharing a long text compute it once, and again after a restart, saying what they say alone (GPU)" {
     try smollm2Shared(.metal);
 }
+
+/// Speculative decoding on the real model (the lookup alone, nothing scripted): prompts that repeat themselves, greedy and
+/// sampled, against the single-stream runner: the same tokens and, on the CPU, the same logits bit for bit.
+fn smollm2Speculation(t: Target) !void {
+    var file = try openFile(golden.file);
+    defer file.close(testing.io);
+    const be = try t.open(gpa, 4);
+    defer be.deinit();
+    var diag: lib.diag.Diag = .{};
+    var model = try lib.model.Model.load(gpa, be, &file, &diag);
+    defer model.deinit();
+    const dec = model.decoder();
+    const n_new: u32 = if (t == .cpu and builtin.mode == .Debug) 6 else 24;
+    const repeated = golden.prompt ++ golden.prompt ++ golden.prompt;
+    const jobs = [_]harness.Job{
+        .{ .prompt = &repeated, .params = .{ .max_tokens = n_new } },
+        .{ .prompt = &golden.prompt, .params = .{ .max_tokens = n_new, .sampling = harness.everyStage(3) } },
+        .{ .prompt = &.{ 4649, 314, 504, 3575, 282, 4649, 314, 504, 3575 }, .params = .{ .max_tokens = n_new } },
+    };
+    const max_len = 96;
+    const tol: f32 = if (t == .cpu) 0 else 5e-3;
+    const want = try harness.soloAll(be, dec, &jobs, max_len, .{});
+    defer harness.freeTraces(want);
+    const run = try harness.runEngine(be, dec, &jobs, .{
+        .max_num_seqs = 3,
+        .max_num_batched_tokens = 32,
+        .max_model_len = max_len,
+        .kv = .{ .block_size = 8, .budget = .{ .bytes = 1 << 30 } },
+        .spec = .{ .max_draft = 6 },
+    }, &.{});
+    defer run.deinit();
+    try harness.expectTraces(want, run.traces, dec.w.n_vocab, tol);
+    try testing.expect(run.stats.draft_tokens > 0); // the repetitions gave the lookup something to guess
+}
+
+test "SmolLM2: speculative decoding by prompt lookup gives what each request gives alone" {
+    try smollm2Speculation(.cpu);
+}
+
+test "SmolLM2: speculative decoding by prompt lookup gives what each request gives alone (GPU)" {
+    try smollm2Speculation(.metal);
+}

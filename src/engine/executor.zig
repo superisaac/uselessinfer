@@ -22,16 +22,20 @@ pub const Error = error{InvalidArgument} || Allocator.Error || backend.Error || 
 pub const SeqStep = struct {
     seq: SeqId,
     tokens: []const u32,
+    /// Speculated tokens: computed after `tokens`, at the positions that follow them (a draft the engine will verify).
+    draft: []const u32 = &.{},
     /// Position of `tokens[0]` in the sequence (the tokens before it are already in the cache).
     pos0: u32,
-    /// Return the logits of the last of `tokens`.
-    want_logits: bool,
+    /// Return the logits of the last `rows` of the step's tokens (`tokens`, then `draft`): one row each, in order.
+    rows: u32 = 0,
 };
 
 pub const Limits = struct {
     /// Most new tokens in one step.
     max_tokens: u32,
     max_seqs: u32,
+    /// Most rows of logits a step returns; 0 means one per sequence.
+    max_rows: u32 = 0,
 };
 
 /// Host-side copies of one group's inputs.
@@ -57,15 +61,17 @@ pub const Executor = struct {
     pos: []i32,
     logits_idx: []i32,
     groups: []GroupStage,
-    /// Logits of the sequences that asked for them, one row of `n_vocab` each, in the order of the steps.
+    /// The rows of logits that the steps asked for, `n_vocab` floats each, in the order of the steps.
     logits: []f32,
 
     /// `plan` is read here and not kept; `view` must stay valid for the executor's lifetime.
     pub fn init(gpa: Allocator, be: Backend, dec: decoder.Decoder, view: decoder.KVView, plan: *const kv_spec.Plan, lim: Limits) Error!Executor {
         if (lim.max_tokens == 0 or lim.max_seqs == 0 or plan.groups.len == 0 or plan.groups.len > decoder.max_groups)
             return error.InvalidArgument;
+        var limits = lim;
+        if (limits.max_rows == 0) limits.max_rows = limits.max_seqs;
         const n_groups = plan.groups.len;
-        var shape: decoder.Shape = .{ .n_tok = lim.max_tokens, .n_seqs = lim.max_seqs, .n_logits = lim.max_seqs, .n_groups = @intCast(n_groups) };
+        var shape: decoder.Shape = .{ .n_tok = lim.max_tokens, .n_seqs = lim.max_seqs, .n_logits = limits.max_rows, .n_groups = @intCast(n_groups) };
         for (plan.groups, 0..) |g, i| {
             shape.max_blocks[i] = g.table_len;
             shape.window[i] = g.spec.window();
@@ -79,9 +85,9 @@ pub const Executor = struct {
         errdefer gpa.free(tokens);
         const pos = try gpa.alloc(i32, lim.max_tokens);
         errdefer gpa.free(pos);
-        const logits_idx = try gpa.alloc(i32, lim.max_seqs);
+        const logits_idx = try gpa.alloc(i32, limits.max_rows);
         errdefer gpa.free(logits_idx);
-        const logits = try gpa.alloc(f32, @as(usize, lim.max_seqs) * dec.w.n_vocab);
+        const logits = try gpa.alloc(f32, @as(usize, limits.max_rows) * dec.w.n_vocab);
         errdefer gpa.free(logits);
         const groups = try gpa.alloc(GroupStage, n_groups);
         errdefer gpa.free(groups);
@@ -111,7 +117,7 @@ pub const Executor = struct {
             .view = view,
             .ws = ws,
             .cmd = Cmd.init(gpa),
-            .limits = lim,
+            .limits = limits,
             .tokens = tokens,
             .pos = pos,
             .logits_idx = logits_idx,
@@ -141,17 +147,20 @@ pub const Executor = struct {
     }
 
     /// Run the new tokens of `steps` (distinct sequences of `mgr`, whose tables must already cover them) through the
-    /// model. Returns the logits rows of the steps that asked for them, in order: `n_vocab` floats each, valid until
-    /// the next call.
+    /// model. Returns the logits rows that the steps asked for, in order: `n_vocab` floats each, valid until the next
+    /// call.
     pub fn run(ex: *Executor, mgr: *const Manager, steps: []const SeqStep) Error![]const f32 {
         const n_vocab = ex.dec.w.n_vocab;
         var n_tok: u32 = 0;
         var n_logits: u32 = 0;
         for (steps) |s| {
-            n_tok += @intCast(s.tokens.len);
-            n_logits += @intFromBool(s.want_logits);
+            const n: u32 = @intCast(s.tokens.len + s.draft.len);
+            if (s.rows > n) return error.InvalidArgument;
+            n_tok += n;
+            n_logits += s.rows;
         }
-        if (steps.len == 0 or steps.len > ex.limits.max_seqs or n_tok == 0 or n_tok > ex.limits.max_tokens) return error.InvalidArgument;
+        if (steps.len == 0 or steps.len > ex.limits.max_seqs or n_tok == 0 or n_tok > ex.limits.max_tokens or n_logits > ex.limits.max_rows)
+            return error.InvalidArgument;
         const n_seqs: u32 = @intCast(steps.len);
 
         var shape: decoder.Shape = .{ .n_tok = n_tok, .n_seqs = n_seqs, .n_logits = n_logits, .n_groups = @intCast(ex.groups.len) };
@@ -172,17 +181,19 @@ pub const Executor = struct {
         var row: usize = 0;
         for (steps, 0..) |s, si| {
             for (ex.groups) |g| g.q_start[si] = @intCast(t);
-            for (s.tokens, 0..) |tok, i| {
+            var k: u32 = 0; // tokens of this sequence so far
+            for ([_][]const u32{ s.tokens, s.draft }) |part| for (part) |tok| {
                 if (tok >= n_vocab) return error.InvalidArgument;
-                const pos: u32 = s.pos0 + @as(u32, @intCast(i));
+                const pos: u32 = s.pos0 + k;
                 ex.tokens[t] = @intCast(tok);
                 ex.pos[t] = @intCast(pos);
                 for (ex.groups, 0..) |g, gi| g.slots[t] = @intCast(mgr.slot(s.seq, gi, pos));
                 t += 1;
-            }
-            for (ex.groups) |g| g.ctx_len[si] = @intCast(s.pos0 + s.tokens.len);
-            if (s.want_logits) {
-                ex.logits_idx[row] = @intCast(t - 1);
+                k += 1;
+            };
+            for (ex.groups) |g| g.ctx_len[si] = @intCast(s.pos0 + k);
+            for (0..s.rows) |r| {
+                ex.logits_idx[row] = @intCast(t - s.rows + r);
                 row += 1;
             }
         }

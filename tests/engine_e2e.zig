@@ -250,7 +250,7 @@ test "stop ids, token limits and aborts among concurrent requests, in a small ca
 }
 
 /// Random prompts and sampling settings; the caller frees with `freeJobs`.
-fn randomJobs(rng: std.Random, n: usize, max_prompt: usize, max_new: u32, n_vocab: u32) ![]Job {
+pub fn randomJobs(rng: std.Random, n: usize, max_prompt: usize, max_new: u32, n_vocab: u32) ![]Job {
     const jobs = try gpa.alloc(Job, n);
     var made: usize = 0;
     errdefer {
@@ -273,13 +273,13 @@ fn randomJobs(rng: std.Random, n: usize, max_prompt: usize, max_new: u32, n_voca
     return jobs;
 }
 
-fn freeJobs(jobs: []Job) void {
+pub fn freeJobs(jobs: []Job) void {
     for (jobs) |j| gpa.free(j.prompt);
     gpa.free(jobs);
 }
 
 /// Blocks a sequence can need in a pool of these options: the smallest cache the plan accepts.
-fn minBlocks(dec: Decoder, o: engine.Options) !u32 {
+pub fn minBlocks(dec: Decoder, o: engine.Options) !u32 {
     const specs = try gpa.alloc(lib.kv.KVSpec, dec.hp.n_layer);
     defer gpa.free(specs);
     dec.kvSpecs(specs);

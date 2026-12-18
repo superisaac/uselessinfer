@@ -437,6 +437,9 @@ fn metrics(ctx: *Context, w: *Io.Writer) !void {
         try w.print("uselessinfer_kv_blocks{{group=\"{d}\",state=\"free\"}} {d}\n", .{ g, snap.free_blocks[g] });
         try w.print("uselessinfer_kv_blocks{{group=\"{d}\",state=\"total\"}} {d}\n", .{ g, snap.total_blocks[g] });
     }
+    try m.counter(w, "spec_steps_total", "Steps of a request that carried a draft (speculative decoding).", snap.stats.draft_steps);
+    try m.counter(w, "spec_draft_tokens_total", "Tokens drafted.", snap.stats.draft_tokens);
+    try m.counter(w, "spec_accepted_tokens_total", "Drafted tokens that the model confirmed.", snap.stats.draft_accepted);
     try m.counter(w, "prefix_cache_lookups_total", "Admissions that looked for a cached prefix.", snap.stats.prefix_lookups);
     try m.counter(w, "prefix_cache_hits_total", "Admissions that found one.", snap.stats.prefix_hits);
     try m.counter(w, "prefix_cache_tokens_total", "Tokens of the requests that looked.", snap.stats.prefix_tokens);

@@ -31,6 +31,11 @@ const Rig = struct {
     port: u16,
 
     fn create(max_seqs: u32, max_len: u32) !*Rig {
+        return createWith(max_seqs, max_len, .{});
+    }
+
+    /// With speculative decoding configured (the engine drafts for the greedy requests it is given).
+    fn createWith(max_seqs: u32, max_len: u32, spec: lib.engine.spec.Config) !*Rig {
         const r = try gpa.create(Rig);
         errdefer gpa.destroy(r);
         r.loaded = try fixture.Loaded.init(gpa, .{ .tokenizer = true, .chat_template = chatml_template, .head_dim = 32, .seed = 3 }, .{});
@@ -47,6 +52,7 @@ const Rig = struct {
             .max_num_batched_tokens = 64,
             .max_model_len = max_len,
             .kv = .{ .block_size = 4, .prefix_cache = true, .budget = .{ .n_blocks = 400 } },
+            .spec = spec,
         });
         errdefer r.eng.destroy();
         r.svc = try server.Service.create(gpa, testing.io, r.eng);
@@ -499,4 +505,54 @@ test "metrics show the requests, the tokens and the prefix cache at work" {
     const hit = metric(m.body, "uselessinfer_prefix_cache_hit_tokens_total");
     try testing.expect(hit >= 64 and hit % 4 == 0);
     try testing.expect(std.mem.find(u8, m.body, "uselessinfer_kv_blocks{group=\"0\",state=\"free\"}") != null);
+}
+
+test "a server that drafts answers requests as one that does not, and counts the drafts" {
+    const plain = try Rig.create(2, 256);
+    defer plain.destroy();
+    const drafting = try Rig.createWith(2, 256, .{ .max_draft = 6, .ngram_min = 1 });
+    defer drafting.destroy();
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prompt = "the cat sat on the mat and the cat sat on the mat and the cat sat on the";
+    // Completions and chat completions, whole and streamed, greedy and sampled (the seed fixes the text): the same texts and
+    // counts, drafts or not.
+    const bodies = [_]struct { path: []const u8, body: []const u8 }{
+        .{ .path = "/v1/completions", .body = try completionBody(arena, prompt, "\"max_tokens\":40") },
+        .{ .path = "/v1/chat/completions", .body = try chatBody(arena, prompt, "\"max_tokens\":30") },
+        .{ .path = "/v1/completions", .body = try completionBody(arena, prompt, "\"max_tokens\":30,\"stream\":true") },
+        .{ .path = "/v1/completions", .body = try std.fmt.allocPrint(arena, "{{\"prompt\":\"{s}\",\"max_tokens\":30,\"temperature\":0.9,\"seed\":5}}", .{prompt}) },
+    };
+    for (bodies) |b| {
+        const want = try call(plain.port, "POST", b.path, b.body);
+        defer want.deinit();
+        const got = try call(drafting.port, "POST", b.path, b.body);
+        defer got.deinit();
+        try testing.expectEqual(@as(u16, 200), got.status);
+        if (std.mem.find(u8, b.body, "\"stream\":true") != null) {
+            const ws = try readStream(arena, want);
+            const gs = try readStream(arena, got);
+            try testing.expectEqualStrings(ws.text.items, gs.text.items);
+            try testing.expectEqualStrings(ws.finish.?, gs.finish.?);
+        } else {
+            const wv = (try want.json(arena)).object;
+            const gv = (try got.json(arena)).object;
+            const wc = wv.get("choices").?.array.items[0];
+            const gc = gv.get("choices").?.array.items[0];
+            try testing.expectEqualStrings(choiceText(wc), choiceText(gc));
+            try testing.expectEqualStrings(wc.object.get("finish_reason").?.string, gc.object.get("finish_reason").?.string);
+            try testing.expectEqual(wv.get("usage").?.object.get("completion_tokens").?.integer, gv.get("usage").?.object.get("completion_tokens").?.integer);
+        }
+    }
+    try waitIdle(drafting);
+    const m = try call(drafting.port, "GET", "/metrics", null);
+    defer m.deinit();
+    // The repeated prompt gave the lookup something to guess; each drafted token is counted once, confirmed or not.
+    try testing.expect(metric(m.body, "uselessinfer_spec_draft_tokens_total") > 0);
+    try testing.expect(metric(m.body, "uselessinfer_spec_steps_total") > 0);
+    try testing.expect(metric(m.body, "uselessinfer_spec_accepted_tokens_total") <= metric(m.body, "uselessinfer_spec_draft_tokens_total"));
+    const m0 = try call(plain.port, "GET", "/metrics", null);
+    defer m0.deinit();
+    try testing.expectEqual(@as(u64, 0), metric(m0.body, "uselessinfer_spec_draft_tokens_total")); // off: always zero
 }

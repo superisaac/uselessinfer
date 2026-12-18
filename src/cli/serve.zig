@@ -28,7 +28,7 @@ pub const usage =
     \\      --chat-template <t>  auto (default: from the model), chatml, olmo, llama3 or none
     \\      --no-prefix-cache    do not share cache blocks between requests that start the same (on by default here)
     \\
-++ args_util.KvOptions.usage ++
+++ args_util.KvOptions.usage ++ args_util.SpecOptions.usage ++
     \\  -h, --help               show this help
     \\
 ;
@@ -48,6 +48,7 @@ const Options = struct {
     chat_template: []const u8 = "auto",
     prefix_cache: bool = true,
     kv: args_util.KvOptions = .{},
+    spec: args_util.SpecOptions = .{},
 };
 
 fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
@@ -83,7 +84,7 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.chat_template = a.value(arg);
         } else if (args_util.is(arg, "", "--no-prefix-cache")) {
             o.prefix_cache = false;
-        } else if (!o.kv.parse(&a, arg)) {
+        } else if (!o.kv.parse(&a, arg) and !o.spec.parse(&a, arg)) {
             fail("serve: unknown option '{s}' (try serve --help)", .{arg});
         }
     }
@@ -95,6 +96,7 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
     if (!o.prefix_cache and (o.kv.prefix_cache or o.kv.ram_tier > 0 or o.kv.ssd_dir != null))
         fail("serve: --no-prefix-cache cannot go with the options of the prefix cache and its tiers", .{});
     o.kv.check("serve");
+    o.spec.check("serve");
     return o;
 }
 
@@ -165,6 +167,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
         .max_model_len = n_ctx,
         .kv = kv,
         .io = io,
+        .spec = o.spec.config(),
     }) catch |err| switch (err) {
         error.BudgetTooSmall => fail("the KV cache cannot hold one sequence of {d} tokens: raise --kv-blocks or lower -c", .{n_ctx}),
         else => fail("cannot set up the engine: {t}", .{err}),
@@ -192,6 +195,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
     std.debug.print("context {d} tokens, {d} requests at once, kv cache {d:.1} MiB{s}\n", .{
         n_ctx, o.parallel, @as(f64, @floatFromInt(eng.store.nbytes())) / (1 << 20), if (kv.prefix_cache) ", prefix cache on" else "",
     });
+    if (o.spec.draft > 0) std.debug.print("speculative decoding: up to {d} tokens drafted per step (prompt lookup)\n", .{o.spec.draft});
     std.debug.print("listening on http://{s}:{d} as '{s}' (Ctrl-C to stop)\n", .{ o.host, srv.port(), alias });
     try out.flush();
 

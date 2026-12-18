@@ -4,6 +4,10 @@
 //! admitted first come first served while budget, sequence slots and blocks last, the last one truncated by the budget
 //! (chunked prefill). There are no separate prefill and decode phases.
 //!
+//! What the budget has left after that goes to drafts (speculative decoding, `spec.zig`): a request that reaches the end
+//! of its tokens in this step may carry guessed tokens, which the engine verifies. A draft takes only budget and blocks
+//! that nobody else needs: it never preempts, and it is shorter, or none, when the cache is short of blocks.
+//!
 //! When the cache runs out of blocks the youngest running request is preempted: its blocks are released, it goes back
 //! to the head of the waiting queue, and it will recompute its tokens (prompt and output so far) when it is admitted
 //! again. The oldest running request can always preempt all the others, and a pool holds at least one full-length
@@ -14,18 +18,24 @@ const Manager = @import("../kv/manager.zig").Manager;
 const PrefixCache = @import("../kv/cache.zig").PrefixCache;
 const Chain = @import("../kv/cache.zig").Chain;
 const request = @import("request.zig");
+const spec = @import("spec.zig");
 
 const Request = request.Request;
 
 pub const Config = struct {
     max_num_seqs: u32,
     max_num_batched_tokens: u32,
+    /// Longest sequence; a draft never goes past the room a request has left before it.
+    max_model_len: u32 = std.math.maxInt(u32),
+    spec: spec.Config = .{},
 };
 
-/// What one request computes in a step: its tokens `n_computed .. n_computed + n_new`.
+/// What one request computes in a step: its tokens `n_computed .. n_computed + n_new`, and then its `draft`, which is
+/// guessed (it lives in the scheduler until the next `schedule`).
 pub const Entry = struct {
     req: *Request,
     n_new: u32,
+    draft: []const u32 = &.{},
 };
 
 pub const Stats = struct {
@@ -42,6 +52,10 @@ pub const Stats = struct {
     prefix_hits: u64 = 0,
     prefix_tokens: u64 = 0,
     prefix_hit_tokens: u64 = 0,
+    /// Speculative decoding: steps of a request that carried a draft, the tokens drafted, and those the model agreed with.
+    draft_steps: u64 = 0,
+    draft_tokens: u64 = 0,
+    draft_accepted: u64 = 0,
 };
 
 pub const Scheduler = struct {
@@ -54,6 +68,8 @@ pub const Scheduler = struct {
     /// In admission order; the last one is the preemption victim.
     running: std.ArrayList(*Request),
     entries: std.ArrayList(Entry),
+    /// `max_draft` tokens for every entry: where the drafts of a step live.
+    draft_buf: []u32,
     stats: Stats = .{},
 
     pub fn init(gpa: Allocator, mgr: *Manager, cfg: Config) Allocator.Error!Scheduler {
@@ -61,8 +77,10 @@ pub const Scheduler = struct {
         errdefer waiting.deinit(gpa);
         var running = try std.ArrayList(*Request).initCapacity(gpa, cfg.max_num_seqs);
         errdefer running.deinit(gpa);
+        const draft_buf = try gpa.alloc(u32, @as(usize, cfg.max_num_seqs) * cfg.spec.max_draft);
+        errdefer gpa.free(draft_buf);
         const entries = try std.ArrayList(Entry).initCapacity(gpa, cfg.max_num_seqs);
-        return .{ .gpa = gpa, .cfg = cfg, .mgr = mgr, .waiting = waiting, .running = running, .entries = entries };
+        return .{ .gpa = gpa, .cfg = cfg, .mgr = mgr, .waiting = waiting, .running = running, .entries = entries, .draft_buf = draft_buf };
     }
 
     /// Releases the queues, not the requests in them (the caller owns those; see `drain`).
@@ -70,6 +88,7 @@ pub const Scheduler = struct {
         s.waiting.deinit(s.gpa);
         s.running.deinit(s.gpa);
         s.entries.deinit(s.gpa);
+        s.gpa.free(s.draft_buf);
         s.* = undefined;
     }
 
@@ -147,13 +166,42 @@ pub const Scheduler = struct {
             if (s.hasWork()) return error.NoProgress;
             return s.entries.items;
         }
+        if (s.cfg.spec.max_draft > 0 and budget > 0) budget = s.addDrafts(budget);
         var total: u32 = 0;
-        for (s.entries.items) |e| total += e.n_new;
+        for (s.entries.items) |e| total += e.n_new + @as(u32, @intCast(e.draft.len));
         s.stats.steps += 1;
         s.stats.tokens += total;
         s.stats.peak_tokens = @max(s.stats.peak_tokens, total);
         s.stats.peak_running = @max(s.stats.peak_running, @as(u32, @intCast(s.running.items.len)));
         return s.entries.items;
+    }
+
+    /// Give drafts to the entries that will sample, out of the `budget_in` tokens that the real work left; returns what is
+    /// left of the budget. The request must reach the end of its tokens in this step, have room for more than one more
+    /// token before `max_tokens` and the model length, and not be backing off. (Any sampler will do: the engine samples
+    /// every token itself, from its own row and with its own random stream, so a draft changes nothing but how many steps
+    /// it takes.)
+    fn addDrafts(s: *Scheduler, budget_in: u32) u32 {
+        const cfg = s.cfg.spec;
+        var budget = budget_in;
+        for (s.entries.items, 0..) |*en, i| {
+            if (budget == 0) break;
+            const req = en.req;
+            if (req.n_computed + en.n_new != req.tokens.items.len) continue;
+            const room = @min(req.params.max_tokens -| req.nOutput(), s.cfg.max_model_len -| @as(u32, @intCast(req.tokens.items.len)));
+            if (room <= 1 or !req.spec.ready()) continue;
+            const want = @min(@min(cfg.max_draft, req.spec.cap), @min(budget, room - 1));
+            const out = s.draft_buf[i * cfg.max_draft ..][0..want];
+            var k: u32 = @intCast(cfg.propose(req.tokens.items, out));
+            // Blocks for the draft positions, if there are free ones: a draft is never worth another request's blocks.
+            const seq = req.seq.?;
+            while (k > 0 and !s.mgr.canGrow(seq, req.n_computed + en.n_new + k)) k -= 1;
+            if (k == 0) continue;
+            s.mgr.grow(seq, req.n_computed + en.n_new + k) catch unreachable;
+            en.draft = out[0..k];
+            budget -= k;
+        }
+        return budget;
     }
 
     /// The youngest running request gives up its blocks and returns to the head of the waiting queue.
@@ -169,12 +217,28 @@ pub const Scheduler = struct {
         s.stats.preemptions += 1;
     }
 
-    /// The step ran: its tokens are in the cache now, and the blocks they filled become findable by other requests.
+    /// The step ran: `n` more of the request's tokens are in the cache now (what it computed, and the drafted tokens that
+    /// were confirmed), and the blocks they filled become findable by other requests. The request's `tokens` must
+    /// already hold them all.
+    pub fn advanceBy(s: *Scheduler, req: *Request, n: u32) void {
+        req.n_computed += n;
+        if (s.cache) |c| c.register(req.seq.?, req.tokens.items, req.n_computed, &req.chain);
+    }
+
+    /// `advanceBy` for every entry of a step whose entries carried no drafts.
     pub fn advance(s: *Scheduler, entries: []const Entry) void {
         for (entries) |e| {
-            e.req.n_computed += e.n_new;
-            if (s.cache) |c| c.register(e.req.seq.?, e.req.tokens.items, e.req.n_computed, &e.req.chain);
+            std.debug.assert(e.draft.len == 0);
+            s.advanceBy(e.req, e.n_new);
         }
+    }
+
+    /// What the step found out about the draft of `req`: the model agreed with `accepted` of its `drafted` tokens.
+    pub fn settleDraft(s: *Scheduler, req: *Request, drafted: u32, accepted: u32) void {
+        s.stats.draft_steps += 1;
+        s.stats.draft_tokens += drafted;
+        s.stats.draft_accepted += accepted;
+        req.spec.record(drafted, accepted, s.cfg.spec.max_draft);
     }
 
     /// A running request is done: release its blocks and take it off the queue (the caller destroys it).
@@ -221,11 +285,21 @@ const Rig = struct {
     next_id: u64 = 1,
 
     fn init(cfgs: []const GroupConfig, max_seqs: u32, budget: u32) !Rig {
+        return initWith(cfgs, max_seqs, budget, .{});
+    }
+
+    /// With speculative decoding configured: the lookup finds the zeros of the fake model in every prompt.
+    fn initWith(cfgs: []const GroupConfig, max_seqs: u32, budget: u32, sc: spec.Config) !Rig {
         const mgr = try testing.allocator.create(Manager);
         errdefer testing.allocator.destroy(mgr);
         mgr.* = try Manager.init(testing.allocator, cfgs, max_seqs);
         errdefer mgr.deinit();
-        return .{ .mgr = mgr, .sched = try Scheduler.init(testing.allocator, mgr, .{ .max_num_seqs = max_seqs, .max_num_batched_tokens = budget }) };
+        return .{ .mgr = mgr, .sched = try Scheduler.init(testing.allocator, mgr, .{
+            .max_num_seqs = max_seqs,
+            .max_num_batched_tokens = budget,
+            .max_model_len = 64,
+            .spec = sc,
+        }) };
     }
 
     fn deinit(r: *Rig) void {
@@ -238,10 +312,14 @@ const Rig = struct {
     }
 
     fn submit(r: *Rig, n_prompt: u32, max_tokens: u32) !*Request {
+        return r.submitWith(n_prompt, .{ .max_tokens = max_tokens });
+    }
+
+    fn submitWith(r: *Rig, n_prompt: u32, params: request.Params) !*Request {
         const prompt = try testing.allocator.alloc(u32, n_prompt);
         defer testing.allocator.free(prompt);
         @memset(prompt, 0);
-        const q = try Request.create(testing.allocator, r.next_id, prompt, .{ .max_tokens = max_tokens }, r.max_model_len);
+        const q = try Request.create(testing.allocator, r.next_id, prompt, params, r.max_model_len);
         r.next_id += 1;
         try r.reqs.append(testing.allocator, q);
         try r.sched.add(q);
@@ -475,4 +553,127 @@ test "random workloads on a tight cache always finish, within the budget, withou
         total_preemptions += r.sched.stats.preemptions;
     }
     try testing.expect(total_preemptions > 0); // the tight pools did force preemptions somewhere
+}
+
+const lookup_cfg = (spec.Config{ .max_draft = 4 }).resolved(false);
+
+test "a request that reaches the end of its tokens carries a draft, out of the budget that the real work left" {
+    var r = try Rig.initWith(&.{pool(32, 0)}, 2, 10, lookup_cfg);
+    defer r.deinit();
+    const q = try r.submit(6, 20);
+    var entries = try r.sched.schedule();
+    try testing.expectEqual(@as(usize, 1), entries.len);
+    try testing.expectEqual(@as(u32, 6), entries[0].n_new);
+    // The tail 0 0 0 occurred before, followed by up to three more zeros (the whole prompt is six): a draft of three.
+    try testing.expectEqual(@as(usize, 3), entries[0].draft.len);
+    try testing.expectEqual(@as(u64, 9), r.sched.stats.tokens); // the real tokens and the draft
+    try testing.expectEqual(@as(u32, 3), r.mgr.tableLen(q.seq.?, 0)); // blocks for the 9 positions
+    try r.mgr.verify();
+    // The budget bounds the draft: room for one more token only.
+    var tight = try Rig.initWith(&.{pool(32, 0)}, 2, 7, lookup_cfg);
+    defer tight.deinit();
+    _ = try tight.submit(6, 20);
+    entries = try tight.sched.schedule();
+    try testing.expectEqual(@as(usize, 1), entries[0].draft.len);
+    // And a step that the real work fills has none.
+    var full = try Rig.initWith(&.{pool(32, 0)}, 2, 6, lookup_cfg);
+    defer full.deinit();
+    _ = try full.submit(6, 20);
+    entries = try full.sched.schedule();
+    try testing.expectEqual(@as(usize, 0), entries[0].draft.len);
+}
+
+test "a request is drafted for if it can emit another token after the next, whatever its sampler" {
+    var r = try Rig.initWith(&.{pool(64, 0)}, 8, 64, lookup_cfg);
+    defer r.deinit();
+    const sampled = try r.submitWith(6, .{ .max_tokens = 20, .sampling = .{ .temp = 0.8, .seed = 1 } });
+    const one = try r.submit(6, 1); // max_tokens 1: the token that the step samples is the last
+    const two = try r.submit(6, 2); // room for one drafted token
+    const long = try r.submit(6, 20);
+    const entries = try r.sched.schedule();
+    try testing.expectEqual(@as(usize, 4), entries.len);
+    for (entries) |e| {
+        if (e.req == one) try testing.expectEqual(@as(usize, 0), e.draft.len);
+        if (e.req == two) try testing.expectEqual(@as(usize, 1), e.draft.len);
+        if (e.req == long or e.req == sampled) try testing.expectEqual(@as(usize, 3), e.draft.len);
+    }
+    // The model length bounds it too: a prompt of 62 tokens leaves room for two, so for one drafted token.
+    var edge = try Rig.initWith(&.{pool(64, 0)}, 2, 80, lookup_cfg);
+    defer edge.deinit();
+    _ = try edge.submit(62, 20);
+    try testing.expectEqual(@as(usize, 1), (try edge.sched.schedule())[0].draft.len);
+}
+
+test "a draft takes only blocks that are free: a shorter one, or none, and never a preemption" {
+    // 3 blocks of 4: a prompt of 10 uses all three, and the draft gets the two slots that are left.
+    var r = try Rig.initWith(&.{pool(3, 0)}, 2, 32, lookup_cfg);
+    defer r.deinit();
+    _ = try r.submit(10, 20);
+    var entries = try r.sched.schedule();
+    try testing.expectEqual(@as(usize, 2), entries[0].draft.len);
+    try r.mgr.verify();
+    // 2 blocks: a prompt of 8 fills them, so no block is free for the draft.
+    var full = try Rig.initWith(&.{pool(2, 0)}, 2, 32, lookup_cfg);
+    defer full.deinit();
+    _ = try full.submit(8, 20);
+    entries = try full.sched.schedule();
+    try testing.expectEqual(@as(usize, 0), entries[0].draft.len);
+    // Two requests in a pool with one block to spare: nothing is preempted for a draft.
+    var two = try Rig.initWith(&.{pool(5, 0)}, 2, 32, lookup_cfg);
+    defer two.deinit();
+    const a = try two.submit(8, 20);
+    const b = try two.submit(8, 20);
+    entries = try two.sched.schedule();
+    // Both are admitted (two blocks each), and the one free block goes to the first draft: the second request has none.
+    try testing.expect(a.status == .running and b.status == .running);
+    try testing.expectEqual(@as(usize, 4), entries[0].draft.len); // the whole 8 + 4 positions fit in 3 blocks
+    try testing.expectEqual(@as(usize, 0), entries[1].draft.len);
+    try testing.expectEqual(@as(u64, 0), two.sched.stats.preemptions);
+    try two.mgr.verify();
+}
+
+test "a draft that was rejected in full makes the request skip a step, and the next one is one token long" {
+    var r = try Rig.initWith(&.{pool(32, 0)}, 2, 32, lookup_cfg);
+    defer r.deinit();
+    const q = try r.submit(6, 40);
+    var entries = try r.sched.schedule();
+    try testing.expectEqual(@as(usize, 3), entries[0].draft.len);
+    // The fake model "rejects" it: the draft is dropped, one token is sampled, only the real tokens were computed.
+    r.sched.advanceBy(q, entries[0].n_new);
+    r.sched.settleDraft(q, 3, 0);
+    q.tokens.appendAssumeCapacity(0);
+    try testing.expectEqual(@as(u64, 1), r.sched.stats.draft_steps);
+    try testing.expectEqual(@as(u64, 3), r.sched.stats.draft_tokens);
+    try testing.expectEqual(@as(u64, 0), r.sched.stats.draft_accepted);
+    // Skipped: one step with no draft.
+    entries = try r.sched.schedule();
+    try testing.expectEqual(@as(u32, 1), entries[0].n_new);
+    try testing.expectEqual(@as(usize, 0), entries[0].draft.len);
+    r.sched.advanceBy(q, 1);
+    q.tokens.appendAssumeCapacity(0);
+    // Then a draft of one token; confirmed in full, the following one is twice as long.
+    entries = try r.sched.schedule();
+    try testing.expectEqual(@as(usize, 1), entries[0].draft.len);
+    r.sched.advanceBy(q, 1 + 1);
+    r.sched.settleDraft(q, 1, 1);
+    q.tokens.appendSliceAssumeCapacity(&.{ 0, 0 });
+    entries = try r.sched.schedule();
+    try testing.expectEqual(@as(usize, 2), entries[0].draft.len);
+    try r.mgr.verify();
+}
+
+test "the blocks of a rejected draft stay with the request and are reused, so the pool never runs short for them" {
+    var r = try Rig.initWith(&.{pool(8, 0)}, 1, 32, lookup_cfg);
+    defer r.deinit();
+    const q = try r.submit(6, 40);
+    var entries = try r.sched.schedule();
+    try testing.expectEqual(@as(u32, 3), r.mgr.tableLen(q.seq.?, 0)); // 9 positions
+    r.sched.advanceBy(q, entries[0].n_new);
+    r.sched.settleDraft(q, 3, 0);
+    q.tokens.appendAssumeCapacity(0);
+    // The next step needs position 6 only: the table already covers it, nothing new is taken.
+    const free_before = r.mgr.freeBlocks(0);
+    entries = try r.sched.schedule();
+    try testing.expectEqual(free_before, r.mgr.freeBlocks(0));
+    try r.mgr.verify();
 }

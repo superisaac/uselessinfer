@@ -3,6 +3,13 @@
 //! or preempted as needed), runs it as one batch through the executor, and samples a token for every request that
 //! reached the end of its tokens. Everything is sized when the engine is created.
 //!
+//! With speculative decoding (`Options.spec`) a request may carry a draft: guessed tokens that follow its own and are
+//! computed in the same step. Row `j` of its logits is the model's opinion after the `j`-th drafted token, so the engine
+//! samples row 0 with the request's own sampler, and if the sampled token is the first drafted one, row 1, and so on:
+//! every token is sampled from the row it would have had without drafts, with the request's own random stream and
+//! history, so the output is the same, token for token, whatever the sampler is; the drafted tokens that were confirmed
+//! save their steps.
+//!
 //! The engine is single-threaded: whoever drives it calls `step` in a loop and reads `events` after each call. (Threads
 //! and a request queue around it are the server's business, M6.)
 const std = @import("std");
@@ -21,6 +28,7 @@ pub const request = @import("request.zig");
 pub const runner = @import("runner.zig");
 pub const sampler = @import("sampler.zig");
 pub const scheduler = @import("scheduler.zig");
+pub const spec = @import("spec.zig");
 
 pub const Executor = executor.Executor;
 pub const Runner = runner.Runner;
@@ -62,6 +70,9 @@ pub const Options = struct {
     memory_bytes: u64 = 0,
     /// The tiers of the prefix cache read and write files, which needs this (`kv.tier`).
     io: ?std.Io = null,
+    /// Speculative decoding (off unless `max_draft` is set); it never changes what a request produces. The engine keeps the
+    /// settings as they were resolved for its model (`opts.spec`).
+    spec: spec.Config = .{},
     observer: ?Observer = null,
 };
 
@@ -85,11 +96,17 @@ pub const Engine = struct {
     /// The engine points at itself (the scheduler at the manager, the executor at the store), so it lives on the heap.
     pub fn create(gpa: Allocator, be: Backend, dec: decoder.Decoder, o: Options) Error!*Engine {
         if (o.max_num_seqs == 0 or o.max_num_batched_tokens == 0 or o.max_model_len == 0) return error.InvalidArgument;
+        try o.spec.validate();
+        const spec_cfg = o.spec.resolved(dec.hp.n_expert > 0);
+        try spec_cfg.validate();
+        // Rows of logits a step can ask for: one per request, and the drafted tokens of each.
+        const max_rows = std.math.mul(u32, o.max_num_seqs, 1 + spec_cfg.max_draft) catch return error.InvalidArgument;
         const e = try gpa.create(Engine);
         errdefer gpa.destroy(e);
         e.gpa = gpa;
         e.dec = dec;
         e.opts = o;
+        e.opts.spec = spec_cfg;
         e.next_id = 1;
         // A step never computes more tokens than the longest sequence has.
         const max_tokens = @min(o.max_num_batched_tokens, o.max_model_len);
@@ -116,15 +133,21 @@ pub const Engine = struct {
         e.exec = try executor.Executor.init(gpa, be, dec, .{ .layers = e.store.layers, .layer_group = e.plan.layer_group }, &e.plan, .{
             .max_tokens = max_tokens,
             .max_seqs = o.max_num_seqs,
+            .max_rows = max_rows,
         });
         errdefer e.exec.deinit();
         e.scratch = try sampler.Scratch.init(gpa, dec.w.n_vocab);
         errdefer e.scratch.deinit();
-        e.sched = try scheduler.Scheduler.init(gpa, &e.mgr, .{ .max_num_seqs = o.max_num_seqs, .max_num_batched_tokens = max_tokens });
+        e.sched = try scheduler.Scheduler.init(gpa, &e.mgr, .{
+            .max_num_seqs = o.max_num_seqs,
+            .max_num_batched_tokens = max_tokens,
+            .max_model_len = o.max_model_len,
+            .spec = spec_cfg,
+        });
         errdefer e.sched.deinit();
         e.steps = try std.ArrayList(executor.SeqStep).initCapacity(gpa, o.max_num_seqs);
         errdefer e.steps.deinit(gpa);
-        e.out = try std.ArrayList(Event).initCapacity(gpa, o.max_num_seqs);
+        e.out = try std.ArrayList(Event).initCapacity(gpa, max_rows);
         errdefer e.out.deinit(gpa);
 
         e.tier = null;
@@ -217,27 +240,40 @@ pub const Engine = struct {
         e.steps.clearRetainingCapacity();
         for (entries) |en| {
             const req = en.req;
+            // A step that reaches the end of the request's tokens samples the next one from its last row, and the drafted
+            // tokens after it have a row each.
+            const ends = req.n_computed + en.n_new == req.tokens.items.len;
             e.steps.appendAssumeCapacity(.{
                 .seq = req.seq.?,
                 .tokens = req.tokens.items[req.n_computed..][0..en.n_new],
+                .draft = en.draft,
                 .pos0 = req.n_computed,
-                // The step reaches the end of the request's tokens: the next one is sampled from this row.
-                .want_logits = req.n_computed + en.n_new == req.tokens.items.len,
+                .rows = if (ends) 1 + @as(u32, @intCast(en.draft.len)) else 0,
             });
         }
         const logits = try e.exec.run(&e.mgr, e.steps.items);
-        e.sched.advance(entries);
         const n_vocab = e.dec.w.n_vocab;
         var row: usize = 0;
         for (entries, e.steps.items) |en, st| {
-            if (!st.want_logits) continue;
-            e.sampleRow(en.req, logits[row * n_vocab ..][0..n_vocab]);
-            row += 1;
+            const req = en.req;
+            if (st.rows == 0) {
+                e.sched.advanceBy(req, en.n_new);
+                continue;
+            }
+            const rows = logits[row * n_vocab ..][0 .. st.rows * n_vocab];
+            row += st.rows;
+            if (en.draft.len > 0) {
+                e.verify(en, rows);
+                continue;
+            }
+            e.sched.advanceBy(req, en.n_new);
+            if (e.sampleRow(req, rows) != null) e.release(req);
         }
     }
 
-    /// Sample the next token of `req` from its logits, record the event, and release the request if it is done.
-    fn sampleRow(e: *Engine, req: *Request, logits: []const f32) void {
+    /// Sample the next token of `req` from its logits and record the event. Returns why the request is done, if it is;
+    /// the caller then releases it.
+    fn sampleRow(e: *Engine, req: *Request, logits: []const f32) ?FinishReason {
         if (e.opts.observer) |ob| ob.onLogits(ob.ctx, req.id, logits);
         const token = req.sampler.sample(&e.scratch, logits, req.history());
         var ev: Event = .{ .id = req.id, .token = token };
@@ -256,15 +292,42 @@ pub const Engine = struct {
         else
             null;
         e.out.appendAssumeCapacity(ev);
-        if (ev.finish != null) {
-            e.sched.finish(req);
-            req.destroy();
+        return ev.finish;
+    }
+
+    fn release(e: *Engine, req: *Request) void {
+        e.sched.finish(req);
+        req.destroy();
+    }
+
+    /// The step computed `en.draft` after the request's own tokens, and `rows` holds one row of logits for the last of
+    /// those tokens and one for each drafted token. Sample row 0; the sampled token is emitted like any other. If it is
+    /// the first drafted token, the model agrees with the draft so far, row 1 was computed with the right context and is
+    /// sampled next, and so on, until a token differs from the draft (it corrects it), the draft is used up (the last token
+    /// is a bonus) or the request is done. The cache holds the request's own tokens and the drafted tokens that were
+    /// confirmed, and that is all `n_computed` counts: the rest is overwritten by the next step.
+    fn verify(e: *Engine, en: scheduler.Entry, rows: []const f32) void {
+        const req = en.req;
+        const n_vocab = e.dec.w.n_vocab;
+        var accepted: u32 = 0;
+        var done: ?FinishReason = null;
+        var j: usize = 0;
+        while (true) {
+            done = e.sampleRow(req, rows[j * n_vocab ..][0..n_vocab]);
+            const hit = j < en.draft.len and req.tokens.items[req.tokens.items.len - 1] == en.draft[j];
+            accepted += @intFromBool(hit);
+            j += 1;
+            if (done != null or !hit) break;
         }
+        e.sched.advanceBy(req, en.n_new + accepted);
+        e.sched.settleDraft(req, @intCast(en.draft.len), accepted);
+        if (done != null) e.release(req);
     }
 };
 
 test {
     _ = executor;
+    _ = spec;
     _ = fingerprint;
     _ = request;
     _ = runner;

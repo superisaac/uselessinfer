@@ -24,12 +24,12 @@ const runEngine = harness.runEngine;
 const expectTraces = harness.expectTraces;
 
 /// What the requests have in common (21 tokens: five blocks of 4 and one more), and the requests.
-const system = [_]u32{ 3, 17, 5, 5, 39, 0, 12, 8, 21, 30, 2, 11, 1, 6, 4, 9, 16, 25, 36, 7, 13 };
-const prompt_a = system ++ [_]u32{ 2, 9, 14 };
-const prompt_b = system ++ [_]u32{ 20, 21 };
-const prompt_c = prompt_a ++ [_]u32{ 33, 34 };
-const prompt_d = system;
-const prompt_other = [_]u32{ 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9 };
+pub const system = [_]u32{ 3, 17, 5, 5, 39, 0, 12, 8, 21, 30, 2, 11, 1, 6, 4, 9, 16, 25, 36, 7, 13 };
+pub const prompt_a = system ++ [_]u32{ 2, 9, 14 };
+pub const prompt_b = system ++ [_]u32{ 20, 21 };
+pub const prompt_c = prompt_a ++ [_]u32{ 33, 34 };
+pub const prompt_d = system;
+pub const prompt_other = [_]u32{ 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9 };
 const max_len = 40;
 const new_tokens = 6;
 

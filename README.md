@@ -2,7 +2,7 @@
 
 A single-binary, zero-dependency LLM inference engine written in Zig 0.16. It loads [GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md)
 models and generates text on the CPU with SIMD and a thread pool or on the Apple GPU with Metal, serving several requests
-at once from a paged KV cache, dense and MoE models, with a prefix cache that can keep its blocks in RAM and on disk, and an
+at once from a paged KV cache, dense and MoE models, with a prefix cache that can keep its blocks in RAM and on disk, speculative decoding by prompt lookup, and an
 OpenAI-compatible HTTP server. The code favors being small and easy to extend over being clever: four extension seams
 (`Backend`, `Arch`, `Quant`, `KVSpec`) and plain structs everywhere else.
 
@@ -17,6 +17,7 @@ OpenAI-compatible HTTP server. The code favors being small and easy to extend ov
 | M4 | Metal backend: zero-copy weights, matrix-unit matmul and attention, concurrent dispatch, `--backend` | done |
 | M5 | MoE models: `moe_route` / `matmul_id` / `moe_combine`, OLMoE, Qwen3-MoE and Mixtral declarations, MoE fixtures | done |
 | M6 | Prefix cache, RAM and SSD tiers, stop strings, chat templates, OpenAI-compatible HTTP server (`serve`) | done |
+| M7 (one item of the pool) | Speculative decoding by prompt lookup (`--spec-draft`): the same output, in fewer steps when the text repeats | done; the rest of the pool is open |
 
 The design, the milestone list and the measured facts behind them are in [`docs/plans/initiative.md`](docs/plans/initiative.md).
 
@@ -35,6 +36,7 @@ zig-out/bin/uselessinfer bench -m model.gguf -n 128 --parallel 8 --kv-dtype-k q8
 zig-out/bin/uselessinfer bench -m model.gguf -p 512 -n 128 -r 5 --backend metal   # the same on the GPU (macOS)
 zig-out/bin/uselessinfer serve -m model.gguf --port 8000 --backend metal      # OpenAI-compatible server, prefix cache on
 zig-out/bin/uselessinfer serve -m model.gguf --kv-ssd-dir ~/.cache/uselessinfer --kv-ssd-max-size 20G   # cached prompts survive a restart
+zig-out/bin/uselessinfer run -m model.gguf -p "..." --chat --spec-draft 8      # speculative decoding: same output, fewer steps on text that repeats
 curl localhost:8000/v1/chat/completions -H 'Content-Type: application/json' \
      -d '{"messages":[{"role":"user","content":"Hi"}],"stream":true}'
 ```
@@ -78,8 +80,18 @@ sooner (SmolLM2 on the CPU 2098 to 43 ms, on Metal 182 to 17 ms; OLMoE on Metal 
 4.5k-token prompt comes back from the files 84 to 98% sooner than it is recomputed (SmolLM2 CPU 8116 to 128 ms, Metal 483 to
 78 ms; OLMoE Metal 3406 to 354 ms). `tools/bench_server.py` measures this against a running server.
 
+Speculative decoding (`--spec-draft N` on `run` and `serve`, off by default) guesses the next N tokens by finding the end
+of the text so far earlier in it (a copied passage, a quoted prompt, a list, code), computes the guesses together with the
+real token in one step, and keeps as many as the model agrees with. The output does not change: every token is still
+sampled from its own row with the request's own sampler, so a request, greedy or sampled, gives the same tokens with the
+same seed with and without it (on the CPU the same logits, bit for bit). On the M2 Max SmolLM2-135M Q8_0 asked to repeat a
+passage runs 2.2x to 2.5x faster on the CPU and 3.1x to 3.9x on Metal (97% of the guesses confirmed), a Python class
+1.14x to 1.19x, an explanation about 1.09x, and text that does not repeat at the speed it had; OLMoE-1B-7B, a model with
+experts, gains 1.4x on Metal on the passage and nothing elsewhere, because the extra tokens of a step wake more experts.
+`tools/bench_spec.py` measures it.
+
 Not yet: SentencePiece tokenizers (Llama 2, Mixtral) and so Mistral's chat formats, split GGUF files, dense Qwen2 /
-Qwen3 architectures, asynchronous writes of the SSD tier, authentication and TLS in the server (it listens on 127.0.0.1
+Qwen3 architectures, a draft model or a tree of candidates for speculative decoding, asynchronous writes of the SSD tier, authentication and TLS in the server (it listens on 127.0.0.1
 unless told otherwise), and fast K-quant kernels on Metal (they are correct but slow: about 96 GB/s for Q4_K).
 
 ## Development

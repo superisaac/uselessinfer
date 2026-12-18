@@ -35,7 +35,7 @@ pub const usage =
     \\      --prompt-ids <a,b,c> debug: use these token ids as the prompt and print token ids
     \\      --logits-stats       debug: print the first, last and summed logits of the prompt
     \\      --logits-at <ids>    debug: print the logits of these token ids (comma separated)
-++ args_util.KvOptions.usage ++
+++ args_util.KvOptions.usage ++ args_util.SpecOptions.usage ++
     \\  -h, --help               show this help
     \\
 ;
@@ -65,6 +65,7 @@ const Options = struct {
     logits_stats: bool = false,
     logits_at: ?[]const u8 = null,
     kv: args_util.KvOptions = .{},
+    spec: args_util.SpecOptions = .{},
 };
 
 fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
@@ -120,7 +121,7 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
             o.logits_stats = true;
         } else if (args_util.is(arg, "", "--logits-at")) {
             o.logits_at = a.value(arg);
-        } else if (!o.kv.parse(&a, arg)) {
+        } else if (!o.kv.parse(&a, arg) and !o.spec.parse(&a, arg)) {
             fail("run: unknown option '{s}' (try run --help)", .{arg});
         }
     }
@@ -132,6 +133,7 @@ fn parse(argv: []const [:0]const u8, out: *std.Io.Writer) !Options {
     if (o.parallel == 0) fail("run: --parallel must be at least 1", .{});
     if (o.batch == 0) fail("run: --batch-size must be at least 1", .{});
     o.kv.check("run");
+    o.spec.check("run");
     return o;
 }
 
@@ -191,6 +193,7 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
         .max_model_len = n_ctx,
         .kv = o.kv.config(.paged),
         .io = io,
+        .spec = o.spec.config(),
         .observer = if (debug.wanted()) .{ .ctx = &debug, .onLogits = Debug.onLogits } else null,
     }) catch |err| failEngine(err, n_ctx);
     defer e.destroy();
@@ -285,6 +288,21 @@ pub fn main(init: std.process.Init, out: *std.Io.Writer, argv: []const [:0]const
     }
     _ = e.flushCache(std.math.maxInt(usize)); // so that the stats show what reached the tiers
     printCacheStats(e);
+    printSpecStats(e);
+}
+
+/// What speculative decoding did, to stderr (nothing when it is off or never drafted).
+pub fn printSpecStats(e: *const engine.Engine) void {
+    const st = e.stats();
+    if (e.opts.spec.max_draft == 0 or st.draft_steps == 0) return;
+    const steps: f64 = @floatFromInt(st.draft_steps);
+    std.debug.print("speculation: {d} tokens drafted in {d} steps, {d} confirmed ({d:.0}%), {d:.2} tokens per drafted step\n", .{
+        st.draft_tokens,
+        st.draft_steps,
+        st.draft_accepted,
+        100 * @as(f64, @floatFromInt(st.draft_accepted)) / @as(f64, @floatFromInt(@max(st.draft_tokens, 1))),
+        (steps + @as(f64, @floatFromInt(st.draft_accepted))) / steps,
+    });
 }
 
 /// What the prefix cache saved, and what its tiers did, to stderr (nothing without a cache).

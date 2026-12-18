@@ -33,10 +33,13 @@ pub const Trace = struct {
     tokens: std.ArrayList(u32) = .empty,
     logits: std.ArrayList(f32) = .empty,
     finish: ?engine.FinishReason = null,
+    /// What the engine reported for each token (logprobs included); only an engine run has them.
+    events: std.ArrayList(engine.Event) = .empty,
 
     pub fn deinit(t: *Trace) void {
         t.tokens.deinit(gpa);
         t.logits.deinit(gpa);
+        t.events.deinit(gpa);
     }
 };
 
@@ -165,6 +168,7 @@ pub fn runEngine(be: Backend, dec: Decoder, jobs: []const Job, o_in: engine.Opti
         for (e.events()) |ev| {
             const i = std.mem.indexOfScalar(engine.RequestId, ids, ev.id).?;
             try traces[i].tokens.append(gpa, ev.token);
+            try traces[i].events.append(gpa, ev);
             if (ev.finish) |f| traces[i].finish = f;
         }
         for (aborts) |a| if (a.step == steps) try testing.expect(try e.abort(ids[a.job]));
@@ -244,4 +248,88 @@ pub fn everyStage(seed: u64) engine.sampler.Params {
         .repetition_penalty = 1.15,
         .frequency_penalty = 0.2,
     };
+}
+
+/// A source of drafts for speculative decoding that knows what every request is going to say: the continuation each job
+/// has when it runs alone (`truth`), right, wrong or spoiled at a random place as the mode says, at random lengths. What the
+/// drafts are does not matter for the exactness of speculation, only for which paths a test takes: confirmed in full, in
+/// part, or not at all. Jobs are told apart by their prompts (the longest that starts the tokens wins).
+pub const Script = struct {
+    jobs: []const Job,
+    truth: []const Trace,
+    n_vocab: u32,
+    prng: std.Random.DefaultPrng,
+    mode: Mode,
+    /// Drafts asked for.
+    calls: u64 = 0,
+
+    pub const Mode = enum {
+        /// As long as allowed, and the truth for as far as there is some.
+        right,
+        /// A token that is not the truth, one to `out.len` of them.
+        wrong,
+        /// One to `out.len` tokens, the first of which are the truth.
+        mixed,
+    };
+
+    pub fn init(jobs: []const Job, truth: []const Trace, n_vocab: u32, seed: u64, mode: Mode) Script {
+        return .{ .jobs = jobs, .truth = truth, .n_vocab = n_vocab, .prng = .init(seed), .mode = mode };
+    }
+
+    pub fn source(sc: *Script) engine.spec.Source {
+        return .{ .ctx = sc, .propose = propose };
+    }
+
+    fn propose(ctx: ?*anyopaque, tokens: []const u32, out: []u32) usize {
+        const sc: *Script = @ptrCast(@alignCast(ctx.?));
+        sc.calls += 1;
+        if (out.len == 0) return 0;
+        const rng = sc.prng.random();
+        // The job whose prompt starts the tokens (the longest, when one prompt starts another).
+        var found: ?usize = null;
+        for (sc.jobs, 0..) |j, i| {
+            if (tokens.len < j.prompt.len or !std.mem.eql(u32, tokens[0..j.prompt.len], j.prompt)) continue;
+            if (found == null or j.prompt.len > sc.jobs[found.?].prompt.len) found = i;
+        }
+        const ji = found orelse return 0;
+        const said = tokens.len - sc.jobs[ji].prompt.len;
+        const truth = sc.truth[ji].tokens.items;
+        const k = switch (sc.mode) {
+            .right => out.len,
+            .wrong, .mixed => rng.intRangeAtMost(usize, 1, out.len),
+        };
+        const n_right = switch (sc.mode) {
+            .right => k,
+            .wrong => 0,
+            .mixed => rng.intRangeAtMost(usize, 0, k),
+        };
+        for (out[0..k], 0..) |*o, i| {
+            const known = said + i < truth.len;
+            const t = if (known) truth[said + i] else rng.uintLessThan(u32, sc.n_vocab);
+            o.* = if (i < n_right and known) t else (t + 1 + rng.uintLessThan(u32, sc.n_vocab - 1)) % sc.n_vocab;
+        }
+        return k;
+    }
+};
+
+/// The events of two runs of the same requests agree: the same tokens, the same finish, logprobs and alternatives (bit for
+/// bit when `tol` is 0, else within `tol`).
+pub fn expectEvents(want: []const Trace, got: []const Trace, tol: f32) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got, 0..) |w, g, i| {
+        errdefer std.debug.print("events of job {d}\n", .{i});
+        try testing.expectEqual(w.events.items.len, g.events.items.len);
+        for (w.events.items, g.events.items, 0..) |a, b, k| {
+            errdefer std.debug.print("event {d}\n", .{k});
+            try testing.expectEqual(a.token, b.token);
+            try testing.expectEqual(a.finish, b.finish);
+            try testing.expectEqual(a.n_top, b.n_top);
+            try testing.expectEqual(a.logprob == null, b.logprob == null);
+            if (a.logprob) |x| try testing.expectApproxEqAbs(x, b.logprob.?, tol);
+            for (a.top[0..a.n_top], b.top[0..b.n_top]) |x, y| {
+                try testing.expectEqual(x.token, y.token);
+                try testing.expectApproxEqAbs(x.logprob, y.logprob, tol);
+            }
+        }
+    }
 }

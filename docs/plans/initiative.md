@@ -151,10 +151,10 @@ uselessinfer/
 │   │   ├── manager.zig            # block tables, slot mapping, window freeing (M3); `take`, the place a cached block is recycled (M6)
 │   │   ├── prefix.zig, cache.zig  # the hash chain; PrefixCache: index, attach, register, evict, flush (M6)
 │   │   └── tier.zig, lru.zig      # RAM hot tier / SSD cold tier, and the LRU map under them (M6)
-│   ├── engine/                    # runner, sampler (M1); executor, request, scheduler, engine (M3); fingerprint (M6)
+│   ├── engine/                    # runner, sampler (M1); executor, request, scheduler, engine (M3); fingerprint (M6); spec (M7)
 │   ├── tokenizer/                 # bpe, pretok, unicode tables, chat templates, stop strings; spm later
 │   └── server/                    # api (wire format), service (the engine thread), http, server (listener) (M6)
-├── tools/                         # compare_llama.py (inspect / tokenize), compare_generate.py (logits / greedy text), gen_unicode.py, bench_server.py (TTFT), openai_sdk_check.py
+├── tools/                         # compare_llama.py (inspect / tokenize), compare_generate.py (logits / greedy text), gen_unicode.py, bench_server.py (TTFT), openai_sdk_check.py, bench_spec.py (speculative decoding)
 ├── tests/                         # ref_ops + ref_model (f64 oracles), conformance (per backend), model_e2e, engine_e2e (+ engine_harness)
 ├── bench/
 └── docs/plans/initiative.md
@@ -478,7 +478,7 @@ pub const AttnMeta = struct {
 };
 ```
 
-- **Sampler** (on the CPU at first): greedy, temperature, top-k, top-p, min-p, repetition / presence / frequency penalties, seed, logprobs. Later: GPU sampling, grammar / JSON constraints, speculative decoding.
+- **Sampler** (on the CPU at first): greedy, temperature, top-k, top-p, min-p, repetition / presence / frequency penalties, seed, logprobs. Later: GPU sampling, grammar / JSON constraints. (Speculative decoding by prompt lookup is built, see M7.)
 - **Threading.** The engine runs the `step()` loop on one thread; server threads submit requests through an MPSC queue and read tokens through a per-request SPSC ring. Asynchronous Metal submission lets the CPU prepare the next step early (the idea behind vLLM's async scheduling, after M6). **As built (M6):** one mutex and two conditions instead of ring buffers (`server/service.zig`): connection threads queue a `Job` and wait for batches of events, the engine thread runs `step` with the mutex released, and a client that leaves cancels its job, which the engine drops.
 - **`EngineConfig`:** `max_num_seqs`, `max_num_batched_tokens`, `max_model_len`, `kv: KVConfig`, `threads`, `backend`.
 
@@ -573,7 +573,7 @@ llama-bench -m MODEL.gguf -p 512 -n 128 -r 2 -ngl 0,99 -t 8 -o md   # ngl 0 = CP
 | M4 | Metal backend | M1 (parallel with M3) | 3–4 wk | [x] |
 | M5 | MoE | M3, M4 | 2 wk | [x] |
 | M6 | Prefix cache + tiering + serving | M3, M5 | 2–3 wk | [x] |
-| M7 | Extension pool (as needed) | - | - | [ ] |
+| M7 | Extension pool (as needed) | - | - | [ ] (speculative decoding done) |
 
 ### M0 Scaffolding
 
@@ -694,7 +694,18 @@ formats stayed out (they need SentencePiece). Everything is in `docs/plans/m6-ca
 
 ### M7 Extension Pool (as needed, unscheduled)
 
-CUDA implementation · MLA (deepseek2) · state caches (Mamba / Qwen3-Next-style hybrids) · speculative decoding · grammar constraints · safetensors / MLX loader · multi-model LRU · TP · Affine KV · GPU sampling · Vulkan.
+CUDA implementation · MLA (deepseek2) · state caches (Mamba / Qwen3-Next-style hybrids) · ~~speculative decoding~~ (done: prompt lookup, below) · grammar constraints · safetensors / MLX loader · multi-model LRU · TP · Affine KV · GPU sampling · Vulkan.
+
+**As built (M7: speculative decoding by prompt lookup).** The first item taken from the pool landed on both backends, for greedy and for
+sampled requests, and a request gives the same tokens with it and without it (on the CPU the same logits bit for bit;
+plan and details: `docs/plans/m7-speculative.md`). It is off unless `--spec-draft N` is given.
+
+- **Structure.** `engine/spec.zig` (the lookup of the longest earlier copy of the text's tail, a per-request controller that backs off after drafts that fail, `Source` for any other guesser); the executor takes `SeqStep.draft` and `rows` (the logits of the last `rows` tokens) in place of `want_logits`; the scheduler gives drafts to requests that reach the end of their tokens, out of the budget and the free blocks that the real work left, never at the cost of a preemption; the engine verifies a draft by sampling its rows in turn with the request's own sampler, and credits `n_computed` with the confirmed tokens before it registers blocks in the prefix cache. `--spec-draft`, `--spec-ngram-max`, `--spec-ngram-min` on `run` and `serve`; `/metrics` has `spec_*` counters; `tools/bench_spec.py`.
+- **Why it is exact, for sampled requests too.** Every token is sampled from the row it would have without drafts, with the request's own sampler, history and random stream; a draft only decides which rows are computed ahead of time. No rejection sampling is involved, and none is needed: it would keep the distribution of the output but not the stream.
+- **Speed (M2 Max, ReleaseFast; machine never idle, load average 4 to 8).** SmolLM2-135M Q8_0 asked to repeat a 100-word passage: 2.23x / 2.54x on the CPU (draft 4 / 8), 3.14x / 3.86x on Metal, 97% of the drafted tokens confirmed; temperature 0.8: 1.96x / 2.08x and 2.54x / 2.76x. A Python class 1.14x (CPU) and 1.19x (Metal), an explanation 1.09x, a JSON list or a count 1.00x (the backoff keeps drafts that fail from costing more than 3%; without it count ran at 0.76x / 0.60x). OLMoE-1B-7B q4_0 (a model with experts: the extra tokens of a step wake more experts, so only copied text pays): 1.43x / 1.41x on Metal and 1.16x / 1.10x on the CPU for the passage, 0.97x to 1.03x for the rest; the engine asks for longer n-grams (4 to 6, where a dense model uses 2 to 3), which turned a loss of 3 to 7% into one of 0 to 3%. `llama-lookup` on the same copy task: about 300 ms against our 267 ms.
+- **Tests.** The lookup against a plain search; the scheduler's draft pass on a fake model; scripted drafts that are right, spoiled or wrong, against the single-stream runner, over cache types and layouts, windows, chunking, threads, preemption, the prefix cache, hybrid and MoE models, stop ids and limits inside a confirmed run, penalties and logprobs, sampled requests and aborts, with nothing computed twice; the server; SmolLM2 with the real lookup. 29 mutants of the logic: 27 caught, 2 equivalent.
+- **Deviations from the plan and open items.** Sampled requests are drafted too (the plan said greedy only); the n-gram lengths depend on the model; drafts cost up to 3% where they do not help, which a cost model of the step (the CPU and a model with experts pay for extra tokens, Metal on a small dense model hardly does) could remove; the output matrix is computed in full for every drafted position (a greedy request without penalties needs only the argmax); on Metal a near tie can go the other way because the step has another shape (OLMoE, once, gap 0.005); no draft model and no tree of candidates.
+- **Size budget (§3, item 8).** 16.2k lines of core Zig, 12.9k without comments and blank lines (M6: 15.8k and 12.7k); `spec.zig` is 145.
 
 **Stage gates.** Review whether the interfaces feel right after M1. After M2 / M4, compare against the §8 baseline; if we are below 50%, profile first and then decide whether to continue.
 

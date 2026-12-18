@@ -152,6 +152,46 @@ pub const KvOptions = struct {
     }
 };
 
+/// The speculative-decoding options `run` and `serve` share.
+pub const SpecOptions = struct {
+    /// 0: off.
+    draft: u32 = 0,
+    /// 0: by model (`engine.spec.Config.resolved`).
+    ngram_max: u32 = 0,
+    ngram_min: u32 = 0,
+
+    pub const usage =
+        \\      --spec-draft <n>     speculative decoding: guess up to n tokens per step from the text so far (prompt lookup)
+        \\                           and verify them in the same step; the output does not change; 0 is off (default)
+        \\      --spec-ngram-max <n> longest tail of the text to look for earlier in it (default 3; 6 for models with experts)
+        \\      --spec-ngram-min <n> shortest tail (default 2; 4 for models with experts, where a wrong guess costs more)
+        \\
+    ;
+
+    /// If `arg` is one of the `--spec-*` options, read its value from `a` and return true.
+    pub fn parse(o: *SpecOptions, a: *Args, arg: []const u8) bool {
+        if (is(arg, "", "--spec-draft")) {
+            o.draft = a.int(u32, arg);
+        } else if (is(arg, "", "--spec-ngram-max")) {
+            o.ngram_max = a.int(u32, arg);
+        } else if (is(arg, "", "--spec-ngram-min")) {
+            o.ngram_min = a.int(u32, arg);
+        } else return false;
+        return true;
+    }
+
+    pub fn config(o: SpecOptions) lib.engine.spec.Config {
+        return .{ .max_draft = o.draft, .ngram_max = o.ngram_max, .ngram_min = o.ngram_min };
+    }
+
+    /// The settings must make sense: say what is wrong rather than let the engine refuse.
+    pub fn check(o: SpecOptions, command: []const u8) void {
+        o.config().validate() catch fail("{s}: --spec-draft is at most {d}, and --spec-ngram-min <= --spec-ngram-max <= {d}", .{
+            command, lib.engine.spec.max_draft_limit, lib.engine.spec.max_ngram_limit,
+        });
+    }
+};
+
 /// Create the backend a command asked for with `--backend`, or exit with a message. The CPU options also configure the
 /// CPU that stands behind a device.
 pub fn openBackend(gpa: std.mem.Allocator, io: std.Io, choice: lib.choose.Choice, cpu_opts: lib.cpu.Options) lib.choose.Chosen {
@@ -224,6 +264,21 @@ test "the prefix cache and tier options" {
     const none = (KvOptions{}).config(.paged);
     try std.testing.expect(!none.prefix_cache and none.tier == null);
     _ = &t;
+}
+
+test "the speculation options" {
+    var a: Args = .{ .items = &.{ "--spec-draft", "6", "--spec-ngram-max", "4", "--spec-ngram-min", "1", "--other" } };
+    var o: SpecOptions = .{};
+    while (a.next()) |arg| {
+        if (!o.parse(&a, arg)) try std.testing.expectEqualStrings("--other", arg);
+    }
+    const c = o.config();
+    try std.testing.expectEqual(@as(u32, 6), c.max_draft);
+    try std.testing.expectEqual(@as(u32, 4), c.ngram_max);
+    try std.testing.expectEqual(@as(u32, 1), c.ngram_min);
+    try c.validate();
+    try std.testing.expectEqual(@as(u32, 0), (SpecOptions{}).config().max_draft); // off by default
+    try std.testing.expectError(error.InvalidArgument, (SpecOptions{ .draft = 99 }).config().validate());
 }
 
 test "the cache options" {

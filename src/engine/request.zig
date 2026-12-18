@@ -9,6 +9,7 @@ const sampler = @import("sampler.zig");
 const kv_manager = @import("../kv/manager.zig");
 const kv_cache = @import("../kv/cache.zig");
 const kv_prefix = @import("../kv/prefix.zig");
+const spec = @import("spec.zig");
 
 pub const RequestId = u64;
 
@@ -58,6 +59,8 @@ pub const Request = struct {
     /// request is admitted).
     salt_hash: u64,
     chain: kv_cache.Chain,
+    /// How drafting has gone for this request (speculative decoding).
+    spec: spec.State = .{},
 
     pub fn create(gpa: Allocator, id: RequestId, prompt: []const u32, params: Params, max_model_len: u32) Allocator.Error!*Request {
         const r = try gpa.create(Request);
